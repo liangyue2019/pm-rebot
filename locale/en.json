@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "QQ bot",
+    "description": "Bridges a QQ official bot into DeepSeek Harness: group mentions and direct messages start an Agent session, and the final answer is sent back as a passive reply.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,1553 @@
+/**
+ * QQ 官方机器人 · DeepSeek Harness Host 插件（骨架版）
+ *
+ * 设计约束（重要）：
+ * 1. 本包是「零依赖」的纯 JavaScript Host 插件。工作区里的本地 bundle 无法可靠地
+ *    import `@deepseek-ai/*`，所以这里不引入 defineTool / schemastery，
+ *    工具定义直接写成运行时的原始 JSON Schema（与 defineTool 编译产物同形），
+ *    参数校验在本文件内手工完成。
+ * 2. 采用 QQ 开放平台的「出站 WebSocket」接入：不需要公网 IP、不需要开放入站端口。
+ * 3. 一条 QQ 会话（群 / 单聊）对应一个 DSH Agent 会话，同一会话内的消息串行处理。
+ * 4. 这是骨架：配置来自插件行的 config；secret 目前写在 config 里，
+ *    正式使用应迁移到 ctx.credentials（见 docs/DETAIL.md 的已知限制）。
+ *
+ * @module @local/dsh-plugin-qq-bot
+ */
+
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const DEFAULT_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
+const DEFAULT_API_BASE = 'https://api.bot.qq.com'
+/** GROUP_AND_C2C_EVENT = 1 << 25，覆盖群 @ 消息与单聊消息。 */
+const DEFAULT_INTENTS = 1 << 25
+/** 一条被动消息最多可回复的次数（平台限制）。 */
+const MAX_PASSIVE_REPLIES = 5
+
+/**
+ * 按 MIME 或文件名推断扩展名。
+ * @param {string} contentType MIME。
+ * @param {string} filename 原文件名。
+ * @returns {string}
+ */
+function extensionOf(contentType, filename) {
+  const byType = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/svg+xml': '.svg',
+  }
+  if (byType[contentType]) return byType[contentType]
+  const match = /\.([a-z0-9]{2,5})$/i.exec(filename || '')
+  return match ? `.${match[1].toLowerCase()}` : '.bin'
+}
+
+/**
+ * 按扩展名推断 MIME。
+ * @param {string} path 文件路径。
+ * @returns {string}
+ */
+function contentTypeOf(path) {
+  const match = /\.([a-z0-9]+)$/i.exec(path || '')
+  const ext = match ? match[1].toLowerCase() : ''
+  const table = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    svg: 'image/svg+xml',
+    json: 'application/json; charset=utf-8',
+    txt: 'text/plain; charset=utf-8',
+  }
+  return table[ext] ?? 'application/octet-stream'
+}
+
+/**
+ * 把模型给的优先级收敛到三档。
+ * @param {unknown} value 模型输出。
+ * @returns {'high'|'medium'|'low'}
+ */
+function normalizeSeverity(value) {
+  const text = str(value).toLowerCase()
+  return text === 'high' || text === 'medium' || text === 'low' ? text : 'medium'
+}
+
+/** 强 BUG 信号：出现就判 BUG。 */
+const STRONG_BUG_WORDS = ['报错', '崩溃', '闪退', '失败', '异常', '打不开', '用不了', '没反应', '不工作', '不对', '坏了', 'error', 'bug', 'crash']
+/** 弱 BUG 信号：只有附带截图或引用时才据此判 BUG。 */
+const WEAK_BUG_WORDS = ['问题', '毛病', '有错']
+
+/**
+ * 纠正模型判定：强 BUG 信号直接判 BUG；
+ * 只有「问题」这类弱信号时，附带截图或引用也算 BUG。
+ * 不把模型已判定的 bug 降级。
+ * @param {object} verdict 模型判定。
+ * @param {string} text 消息正文。
+ * @param {boolean} hasVisual 是否带图片或引用。
+ * @returns {object}
+ */
+export function refineVerdict(verdict, text, hasVisual) {
+  if (!verdict || verdict.isIssue !== true) return verdict
+  if (verdict.kind === 'bug') return verdict
+  const lower = String(text ?? '').toLowerCase()
+  const strong = STRONG_BUG_WORDS.some((word) => lower.includes(word))
+  const weak = WEAK_BUG_WORDS.some((word) => lower.includes(word))
+  if (!strong && !(weak && hasVisual)) return verdict
+  return {
+    ...verdict,
+    kind: 'bug',
+    severity: normalizeSeverity(verdict.severity === 'low' ? 'medium' : verdict.severity),
+  }
+}
+/** 判定为“不是需要登记的问题”时的默认回复。 */
+const DEFAULT_NOT_ISSUE_REPLY = '我暂时没看出需要登记的问题。可以说说具体现象、期望结果或复现步骤，我再帮你记进问题面板。'
+/** 分类器超时（毫秒）；一次 JSON 判断不需要更久。 */
+const CLASSIFY_TIMEOUT_MS = 25_000
+/** 问题类型的中文名。 */
+const KIND_LABELS = {
+  bug: 'BUG',
+  optimization: '优化建议',
+  question: '疑问',
+  other: '其他',
+}
+/** 优先级的显示名。 */
+const SEVERITY_LABELS = { high: '高', medium: '中', low: '低' }
+
+const OP = {
+  DISPATCH: 0,
+  HEARTBEAT: 1,
+  IDENTIFY: 2,
+  RECONNECT: 7,
+  INVALID_SESSION: 9,
+  HELLO: 10,
+  HEARTBEAT_ACK: 11,
+}
+
+/** 插件行名称，便于日志定位。 */
+export const name = 'qq-bot'
+/** 需要 agents 与 tools；两者都由 dsh-base 提供。 */
+export const inject = ['agents', 'tools']
+
+/** 插件目录，用于定位同目录下的 .env。 */
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+
+/**
+ * 解析 .env 文本（只支持 `KEY=VALUE`、`#` 注释、可选引号与 `export ` 前缀）。
+ * @param {string} text 文件内容。
+ * @returns {Record<string, string>}
+ */
+function parseDotEnv(text) {
+  const values = {}
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq).trim().replace(/^export\s+/, '')
+    let value = line.slice(eq + 1).trim()
+    if (value.length >= 2
+      && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.slice(1, -1)
+    }
+    if (key.length > 0) values[key] = value
+  }
+  return values
+}
+
+/**
+ * 依次列出 .env 的候选路径。
+ * QQBOT_DOTENV 指定时只读它；否则先插件目录，再上一级目录（工作区根）。
+ * @returns {string[]}
+ */
+function dotenvCandidates() {
+  const override = str(globalThis.process?.env?.QQBOT_DOTENV)
+  if (override.length > 0) return [override]
+  return [join(MODULE_DIR, '.env'), join(dirname(MODULE_DIR), '.env')]
+}
+
+/**
+ * 读取第一个存在的候选 .env。
+ * @returns {{ path: string, found: boolean, values: Record<string, string> }}
+ */
+function readDotEnv() {
+  const candidates = dotenvCandidates()
+  for (const path of candidates) {
+    try {
+      return { path, found: true, values: parseDotEnv(readFileSync(path, 'utf8')) }
+    } catch {
+      // 该候选不存在或无权限，继续下一个。
+    }
+  }
+  return { path: candidates.join(' | '), found: false, values: {} }
+}
+
+/**
+ * 读取插件配置并补齐默认值。
+ * 凭据优先级：config > 进程环境变量 > 同目录 .env（逐字段判定）。
+ * @param {Record<string, unknown> | undefined} raw 插件行的 config。
+ * @returns {object} 归一化后的配置。
+ */
+function resolveConfig(raw) {
+  const config = raw ?? {}
+  const env = globalThis.process?.env ?? {}
+  const dotenv = readDotEnv()
+  const configAppId = str(config.appId)
+  const configSecret = str(config.clientSecret)
+  const envAppId = str(env.QQBOT_APP_ID)
+  const envSecret = str(env.QQBOT_CLIENT_SECRET)
+  const fileAppId = str(dotenv.values.QQBOT_APP_ID)
+  const fileSecret = str(dotenv.values.QQBOT_CLIENT_SECRET)
+  return {
+    appId: configAppId || envAppId || fileAppId,
+    clientSecret: configSecret || envSecret || fileSecret,
+    appIdSource: configAppId ? 'config' : envAppId ? 'env' : fileAppId ? 'dotenv' : 'none',
+    secretSource: configSecret ? 'config' : envSecret ? 'env' : fileSecret ? 'dotenv' : 'none',
+    envAvailable: typeof globalThis.process?.env === 'object',
+    dotenvPath: dotenv.path,
+    dotenvFound: dotenv.found,
+    apiBase: str(config.apiBase) || DEFAULT_API_BASE,
+    tokenUrl: str(config.tokenUrl) || DEFAULT_TOKEN_URL,
+    intents: int(config.intents, DEFAULT_INTENTS),
+    agentPreset: str(config.agentPreset) || undefined,
+    workspace: str(config.workspace) || undefined,
+    // 可选的模型路由覆盖；不填则用当前的默认模型选择。
+    provider: str(config.provider) || undefined,
+    model: str(config.model) || undefined,
+    allowedGroups: Array.isArray(config.allowedGroups) ? config.allowedGroups.map(str).filter(Boolean) : [],
+    respondToC2C: config.respondToC2C !== false,
+    maxReplyChars: int(config.maxReplyChars, 1500, 50),
+    runTimeoutSeconds: int(config.runTimeoutSeconds, 600, 30),
+    sessionIdleMinutes: int(config.sessionIdleMinutes, 120, 0),
+    maxSessions: int(config.maxSessions, 20, 1),
+    enableTools: config.enableTools !== false,
+    replyPrefix: str(config.replyPrefix),
+    // 问题面板
+    issueMode: config.issueMode !== false,
+    defaultReply: str(config.defaultReply) || DEFAULT_NOT_ISSUE_REPLY,
+    issueKinds: Array.isArray(config.issueKinds) && config.issueKinds.length > 0
+      ? config.issueKinds.map(str).filter(Boolean)
+      : ['bug', 'optimization'],
+    issueStorePath: str(config.issueStorePath) || undefined,
+    issueRoute: str(config.issueRoute) || '/qq-bot/issues',
+  }
+}
+
+/** 取字符串。 */
+function str(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * 只暴露标识的前 4 位，便于确认读到了哪个凭据而不泄露完整值。
+ * @param {string} value 原值。
+ * @returns {string}
+ */
+function maskId(value) {
+  if (value.length === 0) return ''
+  return value.length <= 4 ? '****' : `${value.slice(0, 4)}…`
+}
+
+/** 取整数并夹紧下限。 */
+function int(value, fallback, min = Number.MIN_SAFE_INTEGER) {
+  const n = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(n) && n >= min ? Math.trunc(n) : fallback
+}
+
+/** 等待指定毫秒。 */
+function sleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+/**
+ * 给 Promise 加超时，避免 Agent 运行永久占用会话队列。
+ * @param {Promise<unknown>} promise 被等待的 Promise。
+ * @param {number} ms 超时毫秒。
+ * @param {string} label 超时信息里的动作名。
+ * @returns {Promise<unknown>}
+ */
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时（${Math.round(ms / 1000)} 秒）`)), ms)
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      (error) => { clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
+/**
+ * 发一条日志；不依赖 ctx.logger 的具体实现，缺失时退回 console。
+ * @param {object} ctx 插件上下文。
+ * @param {'info'|'warn'|'error'} level 级别。
+ * @param {string} message 内容。
+ */
+function log(ctx, level, message) {
+  const line = `[qq-bot] ${message}`
+  const logger = ctx?.logger
+  if (logger && typeof logger[level] === 'function') logger[level](line)
+  else if (level === 'error') console.error(line)
+  else if (level === 'warn') console.warn(line)
+  else console.log(line)
+}
+
+/**
+ * 解析一个可用的 WebSocket 构造器。
+ * Node 22+ 有全局 WebSocket；老运行时尝试 ws 包。
+ * @returns {Promise<Function | undefined>}
+ */
+async function resolveWebSocket() {
+  if (typeof globalThis.WebSocket === 'function') return globalThis.WebSocket
+  try {
+    const module = await import('ws')
+    return module.WebSocket ?? module.default
+  } catch {
+    return undefined
+  }
+}
+
+/** 统一的 socket 事件绑定，兼容 addEventListener 与 node 风格。 */
+function bindSocket(socket, handlers) {
+  for (const [event, handler] of Object.entries(handlers)) {
+    if (typeof socket.addEventListener === 'function') socket.addEventListener(event, handler)
+    else if (typeof socket.on === 'function') socket.on(event, handler)
+  }
+}
+
+/** QQ 开放平台 OpenAPI 客户端：负责取 token 与发消息。 */
+class QqApi {
+  /**
+   * @param {object} config 归一化配置。
+   * @param {object} ctx 插件上下文，用于日志。
+   */
+  constructor(config, ctx) {
+    this.config = config
+    this.ctx = ctx
+    this.token = undefined
+    this.expiresAt = 0
+  }
+
+  /**
+   * 取（或复用）AppAccessToken。
+   * @param {AbortSignal} [signal] 取消信号。
+   * @returns {Promise<string>}
+   */
+  async accessToken(signal) {
+    if (this.token && Date.now() < this.expiresAt) return this.token
+    const response = await fetch(this.config.tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ appId: this.config.appId, clientSecret: this.config.clientSecret }),
+      signal,
+    })
+    const data = await response.json()
+    if (!data || typeof data.access_token !== 'string' || data.access_token.length === 0) {
+      throw new Error(`获取 access_token 失败：${JSON.stringify(data).slice(0, 300)}`)
+    }
+    this.token = data.access_token
+    // 官方默认 7200 秒，提前 60 秒过期，避免边界失败。
+    this.expiresAt = Date.now() + (int(data.expires_in, 7200, 60) - 60) * 1000
+    return this.token
+  }
+
+  /**
+   * 带鉴权的请求。
+   * @param {string} path 以 / 开头的路径。
+   * @param {object} [init] fetch 选项。
+   * @returns {Promise<any>} 解析后的 JSON。
+   */
+  async request(path, init = {}) {
+    const token = await this.accessToken(init.signal)
+    const response = await fetch(`${this.config.apiBase}${path}`, {
+      ...init,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `QQBot ${token}`,
+        ...init.headers,
+      },
+    })
+    const text = await response.text()
+    let payload
+    try {
+      payload = text.length > 0 ? JSON.parse(text) : {}
+    } catch {
+      payload = { raw: text }
+    }
+    if (!response.ok) {
+      throw new Error(`${init.method ?? 'GET'} ${path} 失败：HTTP ${response.status} ${text.slice(0, 300)}`)
+    }
+    return payload
+  }
+
+  /**
+   * 取 WebSocket 网关地址。
+   * @returns {Promise<string>}
+   */
+  async gatewayUrl() {
+    for (const path of ['/gateway/bot', '/gateway']) {
+      try {
+        const payload = await this.request(path)
+        if (typeof payload?.url === 'string' && payload.url.length > 0) return payload.url
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        log(this.ctx, 'warn', `获取网关地址 ${path} 失败：${reason}`)
+      }
+    }
+    throw new Error('无法获取 QQ 网关地址，请检查 AppID / Secret 与网络')
+  }
+
+  /**
+   * 下载媒体（QQ 媒体地址需要带鉴权）。
+   * @param {string} url 媒体地址。
+   * @returns {Promise<{ bytes: Buffer, contentType: string }>}
+   */
+  async download(url) {
+    const token = await this.accessToken()
+    const response = await fetch(url, { headers: { authorization: `QQBot ${token}` } })
+    if (!response.ok) throw new Error(`下载媒体失败：HTTP ${response.status}`)
+    return {
+      bytes: Buffer.from(await response.arrayBuffer()),
+      contentType: response.headers.get('content-type') || 'application/octet-stream',
+    }
+  }
+
+  /**
+   * 发送群消息（被动回复）。
+   * @param {string} groupOpenid 群 openid。
+   * @param {object} body 消息体。
+   */
+  sendGroup(groupOpenid, body) {
+    return this.request(`/v2/groups/${encodeURIComponent(groupOpenid)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+
+  /**
+   * 发送单聊消息（被动回复）。
+   * @param {string} userOpenid 用户 openid。
+   * @param {object} body 消息体。
+   */
+  sendC2C(userOpenid, body) {
+    return this.request(`/v2/users/${encodeURIComponent(userOpenid)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+}
+
+/** 去掉 QQ 文本里的 @ 标记。 */
+function stripMentions(text) {
+  return text.replace(/<@!?\d+>/g, '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * 从事件数据里尽量抽出「被引用的消息」。
+ * 实测结构：被引用消息在 `parallel_message.msg_nodes`，引用标记在
+ * `message_scene.ext` 的 `ref_msg_idx=...`。
+ * @param {object} data 事件数据。
+ * @returns {{ text: string, author: string, id: string, messageType: number } | undefined}
+ */
+function extractQuote(data) {
+  if (!data || typeof data !== 'object') return undefined
+  const ext = Array.isArray(data.message_scene?.ext) ? data.message_scene.ext.map(str) : []
+  const refEntry = ext.find((entry) => entry.startsWith('ref_msg_idx=')) ?? ''
+  const refId = refEntry.slice('ref_msg_idx='.length)
+
+  const nodes = data.parallel_message?.msg_nodes
+  if (Array.isArray(nodes) && nodes.length > 0) {
+    const text = nodes.map((node) => str(node?.content)).filter(Boolean).join(' ')
+    const messageType = nodes.map((node) => Number(node?.message_type)).find((value) => Number.isFinite(value)) ?? 0
+    if (text.length > 0 || refId.length > 0) return { text, author: '', id: refId, messageType }
+  }
+
+  for (const candidate of [data.quote, data.quoted_message, data.message_reference]) {
+    if (!candidate || typeof candidate !== 'object') continue
+    const text = str(candidate.content) || str(candidate.text)
+    const id = str(candidate.message_id) || str(candidate.id) || refId
+    if (text.length > 0 || id.length > 0) return { text, author: '', id, messageType: 0 }
+  }
+
+  if (refId.length > 0) return { text: '', author: '', id: refId, messageType: 0 }
+  return undefined
+}
+
+/**
+ * 从事件数据里抽出附件（图片等）。
+ * 实测结构：图片在 `msg_elements[].attachments`；被引用图片同样在这一层。
+ * @param {object} data 事件数据。
+ * @returns {Array<object>}
+ */
+function extractAttachments(data) {
+  const collected = []
+  const push = (item) => {
+    if (!item || typeof item.url !== 'string' || item.url.length === 0) return
+    collected.push({
+      url: item.url,
+      contentType: str(item.content_type) || 'application/octet-stream',
+      filename: str(item.filename),
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      size: Number(item.size) || 0,
+    })
+  }
+  for (const element of Array.isArray(data?.msg_elements) ? data.msg_elements : []) {
+    for (const item of Array.isArray(element?.attachments) ? element.attachments : []) push(item)
+  }
+  for (const item of Array.isArray(data?.attachments) ? data.attachments : []) push(item)
+  return collected
+}
+
+/**
+ * 从事件负载里抽出可处理的入站消息。
+ * @param {string} type 事件名（payload.t）。
+ * @param {object} data 事件数据（payload.d）。
+ * @returns {object | undefined}
+ */
+export function parseInbound(type, data) {
+  if (!data || typeof data !== 'object') return undefined
+  if (type === 'GROUP_AT_MESSAGE_CREATE') {
+    const group = str(data.group_openid)
+    if (!group) return undefined
+    return {
+      kind: 'group',
+      conversation: `group:${group}`,
+      target: group,
+      sender: str(data.author?.member_openid) || 'unknown',
+      text: stripMentions(str(data.content)),
+      eventId: str(data.id),
+      attachments: extractAttachments(data),
+      quote: extractQuote(data),
+      raw: data,
+    }
+  }
+  if (type === 'C2C_MESSAGE_CREATE') {
+    const user = str(data.author?.user_openid) || str(data.author?.id)
+    if (!user) return undefined
+    return {
+      kind: 'c2c',
+      conversation: `c2c:${user}`,
+      target: user,
+      sender: user,
+      text: stripMentions(str(data.content)),
+      eventId: str(data.id),
+      attachments: extractAttachments(data),
+      quote: extractQuote(data),
+      raw: data,
+    }
+  }
+  return undefined
+}
+
+/**
+ * 把长文本切成 QQ 可接受的若干段。
+ * @param {string} text 原文。
+ * @param {number} limit 单段字符上限。
+ * @param {number} [maxChunks] 最多几段，超出部分以省略号收尾。
+ * @returns {string[]}
+ */
+function splitForQq(text, limit, maxChunks = MAX_PASSIVE_REPLIES) {
+  const chars = Array.from(text)
+  if (chars.length <= limit) return [text]
+  const chunks = []
+  for (let index = 0; index < chars.length && chunks.length < maxChunks; index += limit) {
+    const piece = chars.slice(index, index + limit).join('')
+    const truncated = index + limit < chars.length && chunks.length === maxChunks - 1
+    chunks.push(truncated ? `${piece}…` : piece)
+  }
+  return chunks
+}
+
+/** 网关会话：连接、心跳、事件分发、断线重连。 */
+class QqGateway {
+  /**
+   * @param {object} deps 依赖。
+   * @param {QqApi} deps.api OpenAPI 客户端。
+   * @param {object} deps.config 归一化配置。
+   * @param {object} deps.ctx 插件上下文。
+   * @param {(message: object) => void} deps.onMessage 入站消息回调。
+   */
+  constructor({ api, config, ctx, onMessage }) {
+    this.api = api
+    this.config = config
+    this.ctx = ctx
+    this.onMessage = onMessage
+    this.stopped = false
+    this.socket = undefined
+    this.heartbeatTimer = undefined
+    this.sequence = null
+    /** idle | connecting | open | ready | closed */
+    this.state = 'idle'
+    this.botName = ''
+  }
+
+  /** 启动重连循环（不阻塞调用方）。 */
+  start() {
+    this.loop().catch((error) => {
+      log(this.ctx, 'error', `重连循环退出：${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+
+  /** 停止并释放。 */
+  stop() {
+    this.stopped = true
+    this.clearHeartbeat()
+    try {
+      this.socket?.close?.()
+    } catch {
+      // 关闭失败不影响卸载。
+    }
+    this.socket = undefined
+  }
+
+  /** 持续重连，指数退避。 */
+  async loop() {
+    let attempt = 0
+    while (!this.stopped) {
+      try {
+        await this.connectOnce()
+        attempt = 0
+      } catch (error) {
+        log(this.ctx, 'warn', `网关连接失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (this.stopped) break
+      attempt = Math.min(attempt + 1, 6)
+      await sleep(Math.min(1000 * 2 ** attempt, 60_000))
+    }
+  }
+
+  /** 建立一次连接并等到它关闭。 */
+  async connectOnce() {
+    const WebSocketImpl = await resolveWebSocket()
+    if (typeof WebSocketImpl !== 'function') {
+      throw new Error('当前运行时不支持 WebSocket（需要 Node 22+ 全局 WebSocket 或 ws 包）')
+    }
+    const url = await this.api.gatewayUrl()
+    this.state = 'connecting'
+    const socket = new WebSocketImpl(url)
+    this.socket = socket
+    let settle
+    const closed = new Promise((resolve) => { settle = resolve })
+
+    bindSocket(socket, {
+      open: () => {
+        this.state = 'open'
+        log(this.ctx, 'info', '网关已连接，等待 HELLO')
+      },
+      message: (event) => {
+        const raw = typeof event === 'string' ? event : String(event?.data ?? '')
+        if (raw.length === 0) return
+        let payload
+        try {
+          payload = JSON.parse(raw)
+        } catch {
+          return
+        }
+        this.handlePayload(payload, socket)
+      },
+      error: (event) => log(this.ctx, 'warn', `网关错误：${event?.message ?? 'unknown'}`),
+      close: (event) => {
+        this.clearHeartbeat()
+        this.state = 'closed'
+        log(this.ctx, 'warn', `网关断开（code=${event?.code ?? '?'}）`)
+        settle()
+      },
+    })
+
+    await closed
+  }
+
+  /**
+   * 处理一个网关负载。
+   * @param {object} payload 解析后的负载。
+   * @param {object} socket 当前连接。
+   */
+  handlePayload(payload, socket) {
+    if (typeof payload.s === 'number') this.sequence = payload.s
+    switch (payload.op) {
+      case OP.HELLO: {
+        const interval = int(payload.d?.heartbeat_interval, 30_000, 1000)
+        this.startHeartbeat(interval, socket)
+        this.identify(socket)
+        return
+      }
+      case OP.HEARTBEAT_ACK:
+        return
+      case OP.RECONNECT:
+        log(this.ctx, 'info', '服务端要求重连')
+        try {
+          socket.close()
+        } catch {
+          // 忽略关闭失败。
+        }
+        return
+      case OP.INVALID_SESSION:
+        log(this.ctx, 'warn', '会话失效，将重新鉴权')
+        this.sequence = null
+        try {
+          socket.close()
+        } catch {
+          // 忽略关闭失败。
+        }
+        return
+      case OP.DISPATCH: {
+        if (payload.t === 'READY') {
+          this.state = 'ready'
+          this.botName = str(payload.d?.user?.username)
+          log(this.ctx, 'info', `机器人已就绪：${this.botName || 'unknown'}`)
+          return
+        }
+        const message = parseInbound(str(payload.t), payload.d)
+        if (message) this.onMessage(message)
+        return
+      }
+      default:
+    }
+  }
+
+  /** 发送 identify。 */
+  async identify(socket) {
+    try {
+      const token = await this.api.accessToken()
+      this.send(socket, {
+        op: OP.IDENTIFY,
+        d: {
+          token: `QQBot ${token}`,
+          intents: this.config.intents,
+          shard: [0, 1],
+          properties: {},
+        },
+      })
+    } catch (error) {
+      log(this.ctx, 'error', `identify 失败：${error instanceof Error ? error.message : String(error)}`)
+      try {
+        socket.close()
+      } catch {
+        // 忽略关闭失败。
+      }
+    }
+  }
+
+  /** 周期心跳。 */
+  startHeartbeat(interval, socket) {
+    this.clearHeartbeat()
+    this.heartbeatTimer = setInterval(() => {
+      this.send(socket, { op: OP.HEARTBEAT, d: this.sequence })
+    }, interval)
+    if (typeof this.heartbeatTimer?.unref === 'function') this.heartbeatTimer.unref()
+  }
+
+  /** 清理心跳。 */
+  clearHeartbeat() {
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = undefined
+    }
+  }
+
+  /** 安全发送。 */
+  send(socket, payload) {
+    try {
+      socket.send(JSON.stringify(payload))
+    } catch (error) {
+      log(this.ctx, 'warn', `发送失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
+
+/**
+ * 注册 Host 插件。
+ * @param {object} ctx Cordis 上下文。
+ * @param {Record<string, unknown>} [rawConfig] 插件行的 config。
+ */
+export function apply(ctx, rawConfig) {
+  const config = resolveConfig(rawConfig)
+  if (config.appId.length === 0 || config.clientSecret.length === 0) {
+    log(ctx, 'warn', '未配置 appId / clientSecret，插件保持待配置状态（不会连接 QQ）')
+    return
+  }
+  if (typeof fetch !== 'function') {
+    log(ctx, 'error', '当前运行时不支持 fetch，无法访问 QQ OpenAPI')
+    return
+  }
+
+  const api = new QqApi(config, ctx)
+  /** conversation -> { handle, lastUsedAt } */
+  const sessions = new Map()
+  /** conversation -> Promise，保证同一会话串行处理。 */
+  const queues = new Map()
+  /** conversation -> 被动回复序号 */
+  const replySeq = new Map()
+  /** conversation -> 最近一条入站消息的事件 ID，用于把主动发送也走成被动回复 */
+  const lastInbound = new Map()
+  /** sessionId -> conversation */
+  const sessionIndex = new Map()
+  /** 诊断信息：最近一次失败发生在哪个阶段、错误原文、时间。 */
+  const diagnostics = {
+    lastError: undefined,
+    lastErrorPhase: '',
+    lastErrorAt: 0,
+    lastErrorConversation: '',
+    lastMessageAt: 0,
+    lastReplyAt: 0,
+    messagesSeen: 0,
+    runsCompleted: 0,
+    lastTurnKind: '',
+    lastTurnError: '',
+    lastAssistantCount: 0,
+    lastEvent: undefined,
+    lastClassifyMs: 0,
+    lastVerdict: '',
+  }
+
+  /**
+   * 解析这个 Agent 会话要用的模型路由。
+   * 程序创建的 Agent 不会自动继承默认模型，必须显式传 agentOptions。
+   * @returns {{ provider: string, model: string, reasoningEffort?: string } | undefined}
+   */
+  function resolveAgentOptions() {
+    if (config.provider && config.model) {
+      return { provider: config.provider, model: config.model }
+    }
+    const defaults = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+    const selection = defaults?.currentSelection?.()
+    if (selection?.provider && selection?.model) {
+      return {
+        provider: selection.provider,
+        model: selection.model,
+        ...selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {},
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * 取或创建一个 Agent 会话。
+   * @param {string} conversation 会话键。
+   * @returns {Promise<{ handle: object }>}
+   */
+  async function ensureSession(conversation) {
+    const existing = sessions.get(conversation)
+    if (existing && ctx.agents.get(existing.handle.agent.id)) {
+      existing.lastUsedAt = Date.now()
+      return existing
+    }
+    const agentOptions = resolveAgentOptions()
+    if (!agentOptions) {
+      throw new Error('没有可用的模型路由：请在插件配置里填 provider/model，或先在 DSH 里选择默认模型')
+    }
+    const sessionId = randomUUID()
+    const meta = {}
+    if (config.workspace) meta.cwd = config.workspace
+    if (config.agentPreset) meta.agentPreset = config.agentPreset
+    const handle = await ctx.agents.create({ sessionId, meta, agentOptions })
+    const entry = { handle, agentOptions, lastUsedAt: Date.now() }
+    sessions.set(conversation, entry)
+    sessionIndex.set(handle.agent.id, conversation)
+    await enforceSessionLimit()
+    log(ctx, 'info', `已为 ${conversation} 创建 Agent 会话 ${sessionId}（${agentOptions.provider}/${agentOptions.model}）`)
+    return entry
+  }
+
+  /** 超出上限时回收最久未用的会话。 */
+  async function enforceSessionLimit() {
+    if (sessions.size <= config.maxSessions) return
+    const ordered = [...sessions.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)
+    for (const [key, entry] of ordered) {
+      if (sessions.size <= config.maxSessions) break
+      sessions.delete(key)
+      sessionIndex.delete(entry.handle.agent.id)
+      try {
+        await entry.handle.dispose()
+      } catch {
+        // 回收失败不影响后续。
+      }
+      log(ctx, 'info', `已回收空闲会话 ${key}`)
+    }
+  }
+
+  /** 定期回收空闲会话。 */
+  const reaper = config.sessionIdleMinutes > 0
+    ? setInterval(() => {
+      const deadline = Date.now() - config.sessionIdleMinutes * 60_000
+      for (const [key, entry] of [...sessions.entries()]) {
+        if (entry.lastUsedAt > deadline) continue
+        sessions.delete(key)
+        sessionIndex.delete(entry.handle.agent.id)
+        entry.handle.dispose().catch(() => {})
+        log(ctx, 'info', `已回收空闲会话 ${key}`)
+      }
+    }, 60_000)
+    : undefined
+  if (typeof reaper?.unref === 'function') reaper.unref()
+
+  /**
+   * 跑一轮 Agent 并取回最终答复。
+   * @param {object} entry 会话条目。
+   * @param {string} prompt 用户消息。
+   * @returns {Promise<string>}
+   */
+  async function runAgent(entry, prompt) {
+    const agent = entry.handle.agent
+    const session = agent.session
+    const before = session.deriveMessages().length
+    agent.followup({
+      role: 'user',
+      id: randomUUID(),
+      content: [{ type: 'text', text: prompt }],
+      source: { kind: 'user' },
+    })
+    await withTimeout(agent.whenIdle(), config.runTimeoutSeconds * 1000, 'Agent 运行')
+
+    // 记录本轮 turn 的结束原因，便于在没有文本产出时定位是错误、拦截还是空回复。
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    let turnEnd
+    let assistantEvents = 0
+    for (const event of events) {
+      if (event.type === 'turn/end') turnEnd = event
+      if (event.type === 'assistant/message') assistantEvents += 1
+    }
+    const reason = turnEnd?.data?.reason
+    diagnostics.lastTurnKind = typeof reason?.kind === 'string' ? reason.kind : 'none'
+    diagnostics.lastTurnError = reason?.error
+      ? String(reason.error.message ?? JSON.stringify(reason.error))
+      : ''
+    diagnostics.lastAssistantCount = assistantEvents
+
+    const messages = session.deriveMessages()
+    for (let index = messages.length - 1; index >= before; index -= 1) {
+      const message = messages[index]
+      if (message?.role !== 'assistant') continue
+      const text = (message.content ?? [])
+        .filter((block) => block?.type === 'text')
+        .map((block) => block.text)
+        .join('\n')
+        .trim()
+      if (text.length > 0) return text
+    }
+    // 没有可用文本时，把 turn 结束原因带回去，避免只看到一句无信息的兜底。
+    const detail = diagnostics.lastTurnError
+      ? `turn=${diagnostics.lastTurnKind}，${diagnostics.lastTurnError}`
+      : `turn=${diagnostics.lastTurnKind}，assistant 事件 ${assistantEvents} 条`
+    return `（本轮没有生成可发送的文本回复；${detail}）`
+  }
+
+  /**
+   * 发送回复，自动分段并携带被动回复所需的 msg_id。
+   * @param {object} message 入站消息。
+   * @param {string} text 回复正文。
+   */
+  async function reply(message, text) {
+    const body = text.length > 0 ? text : '（本轮没有生成可发送的文本回复）'
+    const withPrefix = config.replyPrefix.length > 0 ? `${config.replyPrefix}${body}` : body
+    const chunks = splitForQq(withPrefix, config.maxReplyChars)
+    // 被动回复的序号按“消息”计，不是按会话累加：每条入站消息都有独立的 1..5 额度。
+    const key = message.eventId ? `${message.conversation}|${message.eventId}` : `active:${message.conversation}`
+    let seq = replySeq.get(key) ?? 0
+    for (const chunk of chunks) {
+      if (seq >= MAX_PASSIVE_REPLIES) {
+        throw new Error(`这条消息的被动回复次数已用完（上限 ${MAX_PASSIVE_REPLIES} 次）`)
+      }
+      seq += 1
+      const payload = { content: chunk, msg_type: 0, msg_seq: seq }
+      if (message.eventId) payload.msg_id = message.eventId
+      if (message.kind === 'group') await api.sendGroup(message.target, payload)
+      else await api.sendC2C(message.target, payload)
+    }
+    replySeq.set(key, seq)
+  }
+
+  /**
+   * 串行处理一条入站消息。
+   * @param {object} message 入站消息。
+   */
+  function handleMessage(message) {
+    if (message.kind === 'c2c' && !config.respondToC2C) return
+    if (message.kind === 'group' && config.allowedGroups.length > 0
+      && !config.allowedGroups.includes(message.target)) return
+    if (message.text.length === 0 && message.attachments.length === 0) return
+    if (message.eventId) lastInbound.set(message.conversation, message.eventId)
+    diagnostics.lastEvent = message.raw
+
+    const previous = queues.get(message.conversation) ?? Promise.resolve()
+    const current = previous
+      .catch(() => {})
+      .then(async () => {
+        let phase = 'session'
+        diagnostics.lastMessageAt = Date.now()
+        diagnostics.messagesSeen += 1
+        try {
+          if (config.issueMode) {
+            // 问题模式：先分类，再决定“登记”还是“回默认文本”，不跑聊天 Agent。
+            phase = 'triage'
+            const answer = await triage(message)
+            phase = 'reply'
+            await reply(message, answer)
+            diagnostics.lastReplyAt = Date.now()
+            return
+          }
+          const entry = await ensureSession(message.conversation)
+          phase = 'run'
+          const answer = await runAgent(entry, message.text)
+          diagnostics.runsCompleted += 1
+          phase = 'reply'
+          await reply(message, answer)
+          diagnostics.lastReplyAt = Date.now()
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          diagnostics.lastError = reason
+          diagnostics.lastErrorPhase = phase
+          diagnostics.lastErrorAt = Date.now()
+          diagnostics.lastErrorConversation = message.conversation
+          log(ctx, 'error', `处理 ${message.conversation} 失败（阶段 ${phase}）：${reason}`)
+          try {
+            await reply(message, `处理失败（${phase}）：${reason}`)
+          } catch {
+            // 二次失败只记录，不再抛出。
+          }
+        }
+      })
+    queues.set(message.conversation, current)
+    current.finally(() => {
+      if (queues.get(message.conversation) === current) queues.delete(message.conversation)
+    })
+  }
+
+  /** 问题库文件路径：默认放在 DSH_HOME 下，避免污染工作区。 */
+  function issueStorePath() {
+    if (config.issueStorePath) return config.issueStorePath
+    const home = str(globalThis.process?.env?.DSH_HOME) || join(homedir(), '.dsh')
+    return join(home, 'qq-bot', 'issues.json')
+  }
+
+  /** 读取问题库；文件缺失或损坏时返回空库。 */
+  function loadBoard() {
+    try {
+      const parsed = JSON.parse(readFileSync(issueStorePath(), 'utf8'))
+      if (parsed && Array.isArray(parsed.issues) && typeof parsed.nextId === 'number') return parsed
+    } catch {
+      // 首次运行或文件损坏，重建空库。
+    }
+    return { nextId: 1, issues: [] }
+  }
+
+  /** 写回问题库（整文件覆盖，数据量小）。 */
+  function saveBoard(board) {
+    const path = issueStorePath()
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify(board, null, 2), 'utf8')
+  }
+
+  /**
+   * 新增一条问题并返回它。
+   * @param {object} fields 除 id/status/createdAt 之外的字段。
+   * @returns {object}
+   */
+  function addIssue(fields) {
+    const board = loadBoard()
+    const issue = { id: board.nextId, status: 'open', createdAt: Date.now(), ...fields }
+    board.nextId += 1
+    board.issues.push(issue)
+    saveBoard(board)
+    return issue
+  }
+
+  /**
+   * 修改一条问题的状态。
+   * @param {number} id 问题编号。
+   * @param {string} status 新状态。
+   * @returns {object | undefined}
+   */
+  function updateIssue(id, status) {
+    const board = loadBoard()
+    const issue = board.issues.find((entry) => entry.id === id)
+    if (!issue) return undefined
+    issue.status = status
+    issue.updatedAt = Date.now()
+    saveBoard(board)
+    return issue
+  }
+
+  /**
+   * 合并字段到一条问题。
+   * @param {number} id 问题编号。
+   * @param {object} fields 要写入的字段。
+   * @returns {object | undefined}
+   */
+  function patchIssue(id, fields) {
+    const board = loadBoard()
+    const issue = board.issues.find((entry) => entry.id === id)
+    if (!issue) return undefined
+    Object.assign(issue, fields, { updatedAt: Date.now() })
+    saveBoard(board)
+    return issue
+  }
+
+  /** 媒体根目录。 */
+  function mediaRoot() {
+    const home = str(globalThis.process?.env?.DSH_HOME) || join(homedir(), '.dsh')
+    return join(home, 'qq-bot', 'media')
+  }
+
+  /**
+   * 把这条消息里的图片/附件落盘，返回可访问的相对路径。
+   * @param {number} issueId 问题编号。
+   * @param {Array<object>} attachments 附件列表。
+   * @returns {Promise<Array<object>>}
+   */
+  async function saveAttachments(issueId, attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return []
+    const dir = join(mediaRoot(), String(issueId))
+    mkdirSync(dir, { recursive: true })
+    const saved = []
+    for (const [index, attachment] of attachments.entries()) {
+      try {
+        const { bytes, contentType } = await api.download(attachment.url)
+        const name = `${index + 1}${extensionOf(contentType || attachment.contentType, attachment.filename)}`
+        writeFileSync(join(dir, name), bytes)
+        saved.push({
+          file: name,
+          url: `/qq-bot/media/${issueId}/${name}`,
+          contentType,
+          width: attachment.width,
+          height: attachment.height,
+          bytes: bytes.length,
+        })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        log(ctx, 'warn', `保存附件失败（问题 #${issueId} 第 ${index + 1} 个）：${reason}`)
+      }
+    }
+    return saved
+  }
+
+  /**
+   * 关键词兜底：拿不到 llm 服务或模型输出无法解析时使用。
+   * 只做最粗的判断，宁可漏记也不要乱记。
+   * @param {string} text 消息正文。
+   * @returns {object}
+   */
+  function heuristicVerdict(text) {
+    const lower = text.toLowerCase()
+    const bugWords = ['报错', '崩溃', '闪退', '失败', '异常', '打不开', '用不了', '没反应', '不工作', '错的', 'bug', 'error', 'crash']
+    const optimizationWords = ['建议', '希望', '优化', '改进', '能不能', '可不可以', '支持一下']
+    if (bugWords.some((word) => lower.includes(word))) {
+      return { isIssue: true, kind: 'bug', title: text.slice(0, 30), summary: text.slice(0, 120), severity: 'medium' }
+    }
+    if (optimizationWords.some((word) => lower.includes(word))) {
+      return { isIssue: true, kind: 'optimization', title: text.slice(0, 30), summary: text.slice(0, 120), severity: 'low' }
+    }
+    return { isIssue: false }
+  }
+
+  /**
+   * 解析分类器输出里的 JSON。
+   * @param {string} answer 模型原文。
+   * @returns {object | undefined}
+   */
+  function parseVerdict(answer) {
+    const start = answer.indexOf('{')
+    const end = answer.lastIndexOf('}')
+    if (start < 0 || end <= start) return undefined
+    try {
+      const parsed = JSON.parse(answer.slice(start, end + 1))
+      if (typeof parsed?.isIssue !== 'boolean') return undefined
+      return parsed
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 让模型判断一条消息是否是需要登记的问题。
+   * 直接调 llm，不创建任何 Session——分类不应在侧栏里留下可见对话。
+   * @param {string} text 消息正文。
+   * @returns {Promise<object>}
+   */
+  async function classify(text) {
+    const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+    const route = resolveAgentOptions()
+    if (!llm || typeof llm.stream !== 'function' || !route) return heuristicVerdict(text)
+
+    const prompt = [
+      '判断下面这条来自 QQ 群的消息，是否属于需要登记到问题面板的事项。',
+      `可登记的类型：${config.issueKinds.join('、')}。bug=缺陷或异常，optimization=优化建议或需求。`,
+      '聊天、问候、道谢、无信息量的内容、单纯咨询用法，都不算需要登记的问题。',
+      '若消息强调「问题/异常/失败/报错/不对」或附带截图说明现象，倾向判为 bug，而不是优化建议。',
+      '优先级：high=阻塞主流程或数据错误或多人受影响；medium=功能异常但能绕行；low=体验、文案或小建议。',
+      '只输出一行 JSON，不要解释，不要代码块：',
+      '{"isIssue":true|false,"kind":"bug"|"optimization"|"other","title":"不超过30字","summary":"一句话概括现象或诉求","severity":"low"|"medium"|"high"}',
+      '消息：',
+      text.slice(0, 2000),
+    ].join('\n')
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), CLASSIFY_TIMEOUT_MS)
+    try {
+      const options = {
+        provider: route.provider,
+        model: route.model,
+        system: '你是问题登记分类器，只输出一行 JSON。',
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        maxTokens: 300,
+        signal: controller.signal,
+      }
+      if (route.reasoningEffort) options.reasoningEffort = route.reasoningEffort
+      let answer = ''
+      let failure
+      for await (const chunk of llm.stream(options)) {
+        if (chunk.type === 'text-delta') {
+          answer += chunk.text
+        } else if (chunk.type === 'finish') {
+          const kind = chunk.reason.kind
+          if (kind === 'error' || kind === 'aborted') failure = chunk.reason.failure
+        }
+      }
+      if (failure) throw new Error(failure.message)
+      const verdict = parseVerdict(answer)
+      if (verdict) return verdict
+      log(ctx, 'warn', `分类输出无法解析，回退关键词：${answer.slice(0, 120)}`)
+      return heuristicVerdict(text)
+    } catch (error) {
+      log(ctx, 'warn', `LLM 分类失败，回退关键词：${error instanceof Error ? error.message : String(error)}`)
+      return heuristicVerdict(text)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * 分类并登记；返回要回复给群里的文本。
+   * @param {object} message 入站消息。
+   * @returns {Promise<string>}
+   */
+  async function triage(message) {
+    // 纯图片消息也要能登记，用占位文本喂给分类器。
+    const quoted = message.quote?.text
+    const promptText = message.text.length > 0
+      ? message.text
+      : quoted ? `[引用消息] ${quoted}` : '[图片消息]'
+    const startedAt = Date.now()
+    let verdict
+    try {
+      // 硬超时：即使适配器忽略 abort，也不能让一条消息永远没有回复。
+      verdict = await withTimeout(classify(promptText), CLASSIFY_TIMEOUT_MS + 5_000, '问题分类')
+    } catch (error) {
+      // 分类失败也要有回应：退回关键词规则，至少不让用户石沉大海。
+      log(ctx, 'warn', `分类超时或失败，回退关键词：${error instanceof Error ? error.message : String(error)}`)
+      verdict = heuristicVerdict(promptText)
+    }
+    diagnostics.lastClassifyMs = Date.now() - startedAt
+    // 规则纠正：强 BUG 信号、或「问题 + 截图/引用」都按 BUG 记。
+    verdict = refineVerdict(verdict, promptText, message.attachments.length > 0 || Boolean(message.quote))
+    diagnostics.lastVerdict = verdict?.isIssue === true
+      ? `${str(verdict.kind) || 'other'}/${normalizeSeverity(verdict.severity)}`
+      : 'not-issue'
+    if (!verdict || verdict.isIssue !== true) return config.defaultReply
+    const kind = config.issueKinds.includes(verdict.kind) ? verdict.kind : 'other'
+    const severity = kind === 'bug' ? normalizeSeverity(verdict.severity) : 'low'
+    const issue = addIssue({
+      kind,
+      severity,
+      title: str(verdict.title) || promptText.slice(0, 30),
+      summary: str(verdict.summary),
+      conversation: message.conversation,
+      reporter: message.sender,
+      sourceText: promptText.slice(0, 2000),
+      qqMsgId: message.eventId || '',
+      quote: message.quote ?? null,
+      media: [],
+    })
+    if (message.attachments.length > 0) {
+      const saved = await saveAttachments(issue.id, message.attachments)
+      if (saved.length > 0) patchIssue(issue.id, { media: saved })
+    }
+    const label = KIND_LABELS[kind] ?? kind
+    const level = SEVERITY_LABELS[severity] ?? severity
+    return `已登记 ${label} #${issue.id}（优先级${level}）：${issue.title}`
+  }
+
+  // 面板数据接口：客户端面板直接读这个只读 JSON。
+  const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
+  if (webServer && typeof webServer.register === 'function') {
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: config.issueRoute,
+      resource: async () => new Response(JSON.stringify({ ...loadBoard(), storePath: issueStorePath() }), {
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      }),
+    }))
+    // 面板里的图片证据：只读静态文件，带路径穿越保护。
+    ctx.effect(() => webServer.register({
+      kind: 'prefix',
+      path: '/qq-bot/media',
+      resource: async (request) => {
+        const pathname = new URL(request.url).pathname
+        const relative = decodeURIComponent(pathname.slice('/qq-bot/media/'.length))
+        const root = mediaRoot()
+        const target = join(root, relative)
+        if (!target.startsWith(root)) return new Response('forbidden', { status: 403 })
+        try {
+          const bytes = readFileSync(target)
+          return new Response(bytes, {
+            headers: {
+              'content-type': contentTypeOf(target),
+              'cache-control': 'private, max-age=86400',
+            },
+          })
+        } catch {
+          return new Response('not found', { status: 404 })
+        }
+      },
+    }))
+  }
+
+  const gateway = new QqGateway({ api, config, ctx, onMessage: handleMessage })
+
+  if (config.enableTools) {
+    ctx.tools.register({
+      name: 'qq_send',
+      description: '向当前对话所在的 QQ 会话主动发送一条文本消息。通常用于在长任务中先回一句进展；本轮结束时助手回复仍会自动发送。',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '要发送的文本，超长会按配置自动分段。' },
+          conversation: { type: 'string', description: '可选的会话键覆盖，例如 group:<group_openid>；省略时发送到本会话。' },
+        },
+        required: ['text'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean' },
+            conversation: { type: 'string' },
+            chunks: { type: 'integer' },
+            note: { type: 'string' },
+          },
+          required: ['ok'],
+        },
+        render(_args, value) {
+          return [{
+            type: 'text',
+            text: value.ok
+              ? `已发送 ${value.chunks ?? 1} 段到 ${value.conversation}`
+              : `发送失败：${value.note ?? '未知原因'}`,
+          }]
+        },
+      },
+      async execute(args, exec) {
+        const text = typeof args?.text === 'string' ? args.text : ''
+        if (text.trim().length === 0) throw new Error('text 不能为空')
+        const conversation = str(args?.conversation) || sessionIndex.get(exec?.agent?.id) || ''
+        if (conversation.length === 0) {
+          return { ok: false, note: '当前会话没有可用的 QQ 目标，请显式传 conversation' }
+        }
+        const [kind, target] = conversation.split(':')
+        if (!target) return { ok: false, note: `无法解析会话键 ${conversation}` }
+        const chunks = splitForQq(text, config.maxReplyChars)
+        // 能拿到最近一条入站消息 ID 时按被动回复发，否则是主动消息（受平台配额限制）。
+        const msgId = lastInbound.get(conversation)
+        const key = msgId ? `${conversation}|${msgId}` : `active:${conversation}`
+        let seq = replySeq.get(key) ?? 0
+        for (const chunk of chunks) {
+          if (seq >= MAX_PASSIVE_REPLIES) {
+            return { ok: false, note: `这条消息的被动回复次数已用完（上限 ${MAX_PASSIVE_REPLIES} 次）`, chunks: seq }
+          }
+          seq += 1
+          const payload = { content: chunk, msg_type: 0, msg_seq: seq }
+          if (msgId) payload.msg_id = msgId
+          if (kind === 'group') await api.sendGroup(target, payload)
+          else await api.sendC2C(target, payload)
+        }
+        replySeq.set(key, seq)
+        return { ok: true, conversation, chunks: chunks.length }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'qq_issues',
+      description: '读取 QQ 群问题面板里登记的条目，或把某条问题标为处理中/已完成。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'update'],
+            description: 'list 为只读查询；update 修改一条问题的状态。',
+          },
+          id: { type: 'integer', description: 'update 时的目标问题编号。' },
+          status: { type: 'string', description: 'update 时的新状态：open（待处理）/ doing（处理中）/ done（已完成）。' },
+          kind: { type: 'string', description: 'list 时可选的类型过滤：bug / optimization / other。' },
+        },
+        required: ['action'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean' },
+            count: { type: 'integer' },
+            summary: { type: 'string' },
+          },
+          required: ['ok'],
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: value.summary ?? '' }]
+        },
+      },
+      async execute(args) {
+        if (args?.action === 'update') {
+          const id = Number(args?.id)
+          const status = str(args?.status)
+          if (!Number.isFinite(id) || id <= 0) return { ok: false, count: 0, summary: 'id 必须是正整数' }
+          if (!['open', 'doing', 'done'].includes(status)) return { ok: false, count: 0, summary: 'status 只能是 open / doing / done' }
+          const issue = updateIssue(id, status)
+          if (!issue) return { ok: false, count: 0, summary: `没有编号为 ${id} 的问题` }
+          return { ok: true, count: 1, summary: `#${issue.id} 已改为 ${issue.status}：${issue.title}` }
+        }
+        const board = loadBoard()
+        const kind = str(args?.kind)
+        const issues = kind ? board.issues.filter((issue) => issue.kind === kind) : board.issues
+        if (issues.length === 0) return { ok: true, count: 0, summary: '问题面板里还没有条目' }
+        const lines = issues.map((issue) => {
+          const label = KIND_LABELS[issue.kind] ?? issue.kind
+          return `#${issue.id} [${issue.status}] ${label} · ${issue.title}`
+        })
+        return { ok: true, count: issues.length, summary: lines.join('\n') }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'qq_debug_event',
+      description: '读取最近一条 QQ 入站事件的原始字段（截断），用于确认图片、引用等字段的实际结构。',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { text: { type: 'string' } },
+          required: ['text'],
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: value.text ?? '' }]
+        },
+      },
+      execute() {
+        const event = diagnostics.lastEvent
+        return Promise.resolve({
+          text: event ? JSON.stringify(event).slice(0, 4000) : '还没有收到任何入站事件',
+        })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'qq_bot_status',
+      description: '读取 QQ 机器人插件的运行状态：已绑定的会话数、配置是否完整、凭据来自配置文件还是环境变量、当前 Agent 会话上限。',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            configured: { type: 'boolean' },
+            sessions: { type: 'integer' },
+            maxSessions: { type: 'integer' },
+            conversations: { type: 'string' },
+            appIdSource: { type: 'string' },
+            secretSource: { type: 'string' },
+            appIdHint: { type: 'string' },
+            envAvailable: { type: 'boolean' },
+            dotenvPath: { type: 'string' },
+            dotenvFound: { type: 'boolean' },
+            gateway: { type: 'string' },
+            bot: { type: 'string' },
+            lastError: { type: 'string' },
+            lastErrorPhase: { type: 'string' },
+            lastErrorAt: { type: 'integer' },
+            messagesSeen: { type: 'integer' },
+            runsCompleted: { type: 'integer' },
+            lastTurnKind: { type: 'string' },
+            lastTurnError: { type: 'string' },
+            lastAssistantCount: { type: 'integer' },
+            model: { type: 'string' },
+            lastVerdict: { type: 'string' },
+            lastClassifyMs: { type: 'integer' },
+          },
+          required: ['configured', 'sessions'],
+        },
+        render(_args, value) {
+          const source = `appId 来源=${value.appIdSource ?? '?'}, secret 来源=${value.secretSource ?? '?'}`
+          const link = `网关=${value.gateway ?? '?'}${value.bot ? `（${value.bot}）` : ''}`
+          const dotenv = `${value.dotenvFound ? '已读取' : '未找到'} ${value.dotenvPath ?? '.env'}`
+          const traffic = `收消息 ${value.messagesSeen ?? 0}，完成 ${value.runsCompleted ?? 0}`
+            + (value.lastVerdict ? `，上次判定 ${value.lastVerdict}（${value.lastClassifyMs ?? 0}ms）` : '')
+          const turn = value.lastTurnKind
+            ? `；上轮 turn=${value.lastTurnKind}${value.lastTurnError ? `（${value.lastTurnError}）` : ''}，assistant 事件 ${value.lastAssistantCount ?? 0}`
+            : ''
+          const failure = value.lastError
+            ? `；最近错误（阶段 ${value.lastErrorPhase}）：${value.lastError}`
+            : '；最近无错误'
+          const model = value.model ? `模型=${value.model}` : '模型=未解析'
+          return [{
+            type: 'text',
+            text: `QQ 机器人：${link}；${value.sessions}/${value.maxSessions} 个会话；${traffic}；${source}；${model}；appId=${value.appIdHint || '未读到'}；.env ${dotenv}${turn}${failure}`,
+          }]
+        },
+      },
+      execute() {
+        return Promise.resolve({
+          configured: config.appId.length > 0 && config.clientSecret.length > 0,
+          sessions: sessions.size,
+          maxSessions: config.maxSessions,
+          conversations: [...sessions.keys()].join(', '),
+          appIdSource: config.appIdSource,
+          secretSource: config.secretSource,
+          appIdHint: maskId(config.appId),
+          envAvailable: config.envAvailable,
+          dotenvPath: config.dotenvPath,
+          dotenvFound: config.dotenvFound,
+          gateway: gateway.state,
+          bot: gateway.botName,
+          lastError: diagnostics.lastError ?? '',
+          lastErrorPhase: diagnostics.lastErrorPhase,
+          lastErrorAt: diagnostics.lastErrorAt,
+          messagesSeen: diagnostics.messagesSeen,
+          runsCompleted: diagnostics.runsCompleted,
+          lastTurnKind: diagnostics.lastTurnKind,
+          lastTurnError: diagnostics.lastTurnError,
+          lastAssistantCount: diagnostics.lastAssistantCount,
+          lastVerdict: diagnostics.lastVerdict,
+          lastClassifyMs: diagnostics.lastClassifyMs,
+          model: (() => {
+            const route = resolveAgentOptions()
+            return route ? `${route.provider}/${route.model}` : ''
+          })(),
+        })
+      },
+    })
+  }
+
+  ctx.effect(() => () => {
+    if (reaper !== undefined) clearInterval(reaper)
+    gateway.stop()
+    for (const entry of sessions.values()) {
+      entry.handle.dispose().catch(() => {})
+    }
+    sessions.clear()
+    sessionIndex.clear()
+    queues.clear()
+  })
+
+  gateway.start()
+  log(ctx, 'info', `QQ 机器人已启动（intents=${config.intents}, preset=${config.agentPreset ?? '默认'}）`)
+}

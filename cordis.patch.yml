@@ -1,0 +1,4 @@
+- insert:
+    - id: qq-bot
+      name: '@local/dsh-plugin-qq-bot'
+      config: {}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "QQ 机器人",
+    "description": "把 QQ 官方机器人接入 DeepSeek Harness：群聊 @ 消息与单聊消息会创建 Agent 会话，最终答复以被动回复发回原会话。",
+    "detail": "docs/DETAIL.md"
+  }
+}
