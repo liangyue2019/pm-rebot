@@ -100,7 +100,25 @@ QQBOT_CLIENT_SECRET=你的AppSecret
 
 未验证：收到真实群消息后完成一次完整的 Agent 回复（模型路由已修复，等待实机验证），以及长文本分段与 5 次被动回复上限的实际表现。
 
-## 问题面板（issue triage）
+## 客户端面板的构建
+
+面板用 TypeScript + TSX 写，esbuild 打包成 DSH 要求的 lazy-CJS 工厂格式：
+
+| 命令 | 作用 |
+| --- | --- |
+| `pnpm install` | 安装 antd / esbuild / typescript |
+| `pnpm build` | 产出 `dist/client.js`（约 495 KiB） |
+| `pnpm typecheck` | `tsc --noEmit` |
+
+源码在 `src/client/`：`index.tsx`（插件入口、两个插槽注册）、`IssuePanel.tsx`（antd 面板）、`types.ts`。
+
+**关键约束**：`react` 与 `react-dom` 通过 `dsh.client.external` 向宿主模块表申请，**不打进产物**。打包第二份 React 会让 antd 的 hooks 落在另一个 React 实例上，直接崩。构建后检查过：产物里 `require("react")` 出现 269 次、`require("react-dom")` 7 次，没有任何内联的 React 源码。
+
+改动 `src/` 后必须 `pnpm build` 再刷新页面。`dist/client.js` 要提交进仓库——否则别人 clone 下来没有可加载的客户端产物（`dist/client.bundle.cjs` 是中间文件，已忽略）。
+
+组件库用 **Ant Design 5**：`ConfigProvider` 统一主题与中文 locale，`Segmented` 做状态过滤，`Image.PreviewGroup` 提供点击放大，`Tag` / `Card` / `Empty` / `Alert` / `Spin` 负责其余展示。
+
+
 
 群里的消息不再直接进聊天，而是先过一次**分类**：
 
