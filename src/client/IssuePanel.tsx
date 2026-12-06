@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import {
-  Alert, Button, Card, Empty, Image, Segmented, Space, Spin, Tag, Typography,
-} from 'antd'
+import { Alert, Button, Empty, Image, Segmented, Space, Spin, Tag } from 'antd'
 import type { Board, Issue, IssueKind, IssueSeverity, IssueStatus } from './types'
-
-const { Text, Title } = Typography
 
 const ISSUE_ROUTE = '/qq-bot/issues'
 const REFRESH_MS = 15_000
+
+/** 手写样式用的基础色（不引入 antd 的 Typography / Card）。 */
+const INK = '#1f2329'
+const INK_SECONDARY = '#8c8c8c'
+const INK_TERTIARY = '#a6a6a6'
+const BORDER = '#f0f0f0'
+const CARD_BG = '#ffffff'
 
 const KIND_META: Record<IssueKind, { label: string; color: string }> = {
   bug: { label: 'BUG', color: 'red' },
@@ -31,7 +34,12 @@ const STATUS_META: Record<IssueStatus, { label: string; color: string }> = {
 const FILTERS = ['all', 'open', 'doing', 'done'] as const
 type Filter = (typeof FILTERS)[number]
 
-/** 一条问题。 */
+/** 次要文字。 */
+function Muted({ children, size = 12 }: { children: React.ReactNode; size?: number }) {
+  return <span style={{ color: INK_SECONDARY, fontSize: size }}>{children}</span>
+}
+
+/** 一条问题：手写卡片，替代 antd Card。 */
 function IssueCard({ issue }: { issue: Issue }) {
   const kind = KIND_META[issue.kind] ?? KIND_META.other
   const status = STATUS_META[issue.status] ?? STATUS_META.open
@@ -39,50 +47,63 @@ function IssueCard({ issue }: { issue: Issue }) {
   const media = Array.isArray(issue.media) ? issue.media : []
 
   return (
-    <Card size="small" styles={{ body: { padding: 12 } }}>
-      <Space direction="vertical" size={6} style={{ width: '100%' }}>
-        <Space size={8} wrap>
-          <Text type="secondary">#{issue.id}</Text>
-          <Tag color={kind.color}>{kind.label}</Tag>
-          {issue.kind === 'bug' && severity ? <Tag color={severity.color}>{severity.label}</Tag> : null}
-          <Tag color={status.color}>{status.label}</Tag>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {new Date(issue.createdAt).toLocaleString()}
-          </Text>
-        </Space>
-        <Text strong style={{ fontSize: 13 }}>{issue.title}</Text>
-        {issue.summary ? (
-          <Text type="secondary" style={{ fontSize: 12 }}>{issue.summary}</Text>
+    <div
+      style={{
+        border: `1px solid ${BORDER}`,
+        borderRadius: 8,
+        background: CARD_BG,
+        padding: '10px 12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <Muted>#{issue.id}</Muted>
+        <Tag color={kind.color} style={{ marginInlineEnd: 0 }}>{kind.label}</Tag>
+        {issue.kind === 'bug' && severity ? (
+          <Tag color={severity.color} style={{ marginInlineEnd: 0 }}>{severity.label}</Tag>
         ) : null}
-        {issue.quote?.text ? (
-          <div style={{ borderLeft: '2px solid #d1d5db', paddingLeft: 8 }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              引用：{issue.quote.text.slice(0, 160)}
-            </Text>
-          </div>
-        ) : null}
-        {media.length > 0 ? (
-          <Image.PreviewGroup>
-            <Space wrap size={6}>
-              {media.map((item) => (
-                <Image
-                  key={item.file}
-                  src={item.url}
-                  width={88}
-                  height={88}
-                  style={{ objectFit: 'cover', borderRadius: 6 }}
-                  alt={item.file}
-                />
-              ))}
-            </Space>
-          </Image.PreviewGroup>
-        ) : null}
-        <Space size={12} style={{ fontSize: 11 }}>
-          {issue.reporter ? <Text type="secondary">提交者 {issue.reporter}</Text> : null}
-          {issue.conversation ? <Text type="secondary">{issue.conversation}</Text> : null}
-        </Space>
-      </Space>
-    </Card>
+        <Tag color={status.color} style={{ marginInlineEnd: 0 }}>{status.label}</Tag>
+        <Muted>{new Date(issue.createdAt).toLocaleString()}</Muted>
+      </div>
+
+      <div style={{ fontSize: 13, fontWeight: 600, color: INK, lineHeight: 1.5 }}>
+        {issue.title}
+      </div>
+
+      {issue.summary ? (
+        <div style={{ fontSize: 12, color: INK_SECONDARY, lineHeight: 1.55 }}>{issue.summary}</div>
+      ) : null}
+
+      {issue.quote?.text ? (
+        <div style={{ borderLeft: `2px solid ${BORDER}`, paddingLeft: 8 }}>
+          <Muted>引用：{issue.quote.text.slice(0, 160)}</Muted>
+        </div>
+      ) : null}
+
+      {media.length > 0 ? (
+        <Image.PreviewGroup>
+          <Space wrap size={6}>
+            {media.map((item) => (
+              <Image
+                key={item.file}
+                src={item.url}
+                width={88}
+                height={88}
+                style={{ objectFit: 'cover', borderRadius: 6 }}
+                alt={item.file}
+              />
+            ))}
+          </Space>
+        </Image.PreviewGroup>
+      ) : null}
+
+      <div style={{ display: 'flex', gap: 12, fontSize: 11, color: INK_TERTIARY }}>
+        {issue.reporter ? <span>提交者 {issue.reporter}</span> : null}
+        {issue.conversation ? <span>{issue.conversation}</span> : null}
+      </div>
+    </div>
   )
 }
 
@@ -137,13 +158,13 @@ export default function IssuePanel({ onClose }: { onClose?: () => void }) {
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '14px 20px 0' }}>
-      <Space align="center" style={{ width: '100%', marginBottom: 10 }} wrap>
-        <Title level={5} style={{ margin: 0 }}>问题面板</Title>
-        <Text type="secondary">共 {counts.all} 条</Text>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+        <span style={{ fontSize: 15, fontWeight: 600, color: INK }}>问题面板</span>
+        <Muted>共 {counts.all} 条</Muted>
         <span style={{ flex: 1 }} />
         <Button size="small" onClick={() => void load()} loading={loading}>刷新</Button>
         {onClose ? <Button size="small" onClick={onClose}>返回对话</Button> : null}
-      </Space>
+      </div>
 
       <Segmented
         options={segments}
@@ -170,16 +191,16 @@ export default function IssuePanel({ onClose }: { onClose?: () => void }) {
         ) : issues.length === 0 ? (
           <Empty description={`没有「${filter === 'all' ? '全部' : STATUS_META[filter].label}」状态的问题`} />
         ) : (
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {issues.map((issue) => <IssueCard key={issue.id} issue={issue} />)}
-          </Space>
+          </div>
         )}
       </div>
 
-      <div style={{ padding: '8px 0', borderTop: '1px solid #f0f0f0' }}>
-        <Text type="secondary" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+      <div style={{ padding: '8px 0', borderTop: `1px solid ${BORDER}` }}>
+        <span style={{ fontSize: 11, color: INK_TERTIARY, wordBreak: 'break-all' }}>
           {board?.storePath ? `数据：${board.storePath}` : '数据：未就绪'}
-        </Text>
+        </span>
       </div>
     </div>
   )

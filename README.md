@@ -105,30 +105,32 @@ QQBOT_CLIENT_SECRET=你的AppSecret
 
 | 命令 | 作用 |
 | --- | --- |
-| `pnpm install` | 安装 antd / esbuild / typescript |
-| `pnpm build` | 产出 `dist/client.js`（约 495 KiB） |
+| `pnpm install` | 安装 antd / vite / typescript |
+| `pnpm build` | Vite 构建 → 包装 → `dist/client.js`（约 254 KiB） |
 | `pnpm typecheck` | `tsc --noEmit` |
 
 源码在 `src/client/`：`index.tsx`（插件入口、两个插槽注册）、`IssuePanel.tsx`（antd 面板）、`types.ts`。
 
-### 打包器选型：esbuild vs Vite
+### 打包器与体积
 
-试过 Vite 8（Rolldown）的库模式，产物更大，最终保留 esbuild：
+当前用 **Vite 8（Rolldown + Oxc 压缩）** 构建。Vite 8 起内置 esbuild 被移除，`minify: 'esbuild'` 需单独安装 esbuild，因此改用 `minify: 'oxc'`。
 
-| | esbuild | Vite 8 / Rolldown |
-| --- | --- | --- |
-| 原始 | **494.7 KiB** | 506.3 KiB |
-| gzip | **161.4 KiB** | 163.3 KiB |
-| brotli | 134.0 KiB | 134.1 KiB |
-| 构建耗时 | 1.47s | 0.62s |
+体积演进：
 
-结论：**体积瓶颈是 antd 本身，不是打包器的 tree-shaking**。证据：
+| 阶段 | 原始 | gzip | brotli |
+| --- | --- | --- | --- |
+| 手写 JS（零依赖） | 12 KiB | — | — |
+| antd 全量（Card + Typography 等） | 494.7 KiB | 161.4 KiB | 134.0 KiB |
+| 去掉 Card / Typography，卡片手写 | **253.5 KiB** | **83.0 KiB** | **69.6 KiB** |
 
+结论：**体积的决定因素是用了多少个 antd 组件，不是打包器**。证据：
+
+- 同一组件集下，esbuild 与 Vite 产物几乎一致（494.7 vs 506.3 KiB，brotli 134.0 vs 134.1）
 - 深路径导入 vs barrel 导入：480.6 KiB vs 480.6 KiB，一个字节都不差
 - 单组件地板价：无 antd 0.7 KiB、ConfigProvider 81.5、Button 130.8、Segmented 88.0、Image 153.9、Card 280.6、Typography 270.1
 - antd v5 是 CSS-in-JS，样式引擎和主题 token 是运行时，必须进 JS
 
-本项目源码只有 5.6 KiB。要压体积应该从"少用 antd 组件"入手，换打包器没有用。
+`Card` 和 `Typography` 各占 270–280 KiB，却只用来画"圆角边框"和"文字样式"，所以改成手写 div，直接用去一半体积。
 
 
 
