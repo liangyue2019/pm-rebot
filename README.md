@@ -94,7 +94,6 @@ QQBOT_CLIENT_SECRET=你的AppSecret
 - **真实凭据下网关连上了**：`qq_bot_status` 返回 `网关=ready（dsh-robot）`，说明取 token → 网关 → identify → READY 整条链路可用
 - 凭据来源链路：config → 进程环境变量 → `.env`，逐字段判定，含 `.env` 命中与缺失两种情况
 - **真实凭据从工作区根 `.env` 读取成功**：`qq_bot_status` 返回 `appId 来源=dotenv, secret 来源=dotenv`、`.env 已读取 D:\PycharmProjects\pm-robot\.env`，且 `网关=ready（dsh-robot）`
-
 - 模型路由：程序创建的 Agent 不继承默认模型，插件改为读取 `ctx.agentDefaultModel` 并显式传 `agentOptions`
 - 失败可诊断：`qq_bot_status` 会报告最近一次失败发生在哪个阶段（`session` / `run` / `reply`）、上一轮 `turn` 的结束原因与错误原文
 
@@ -111,6 +110,27 @@ QQBOT_CLIENT_SECRET=你的AppSecret
 | `pnpm typecheck` | `tsc --noEmit` |
 
 源码在 `src/client/`：`index.tsx`（插件入口、两个插槽注册）、`IssuePanel.tsx`（antd 面板）、`types.ts`。
+
+### 打包器选型：esbuild vs Vite
+
+试过 Vite 8（Rolldown）的库模式，产物更大，最终保留 esbuild：
+
+| | esbuild | Vite 8 / Rolldown |
+| --- | --- | --- |
+| 原始 | **494.7 KiB** | 506.3 KiB |
+| gzip | **161.4 KiB** | 163.3 KiB |
+| brotli | 134.0 KiB | 134.1 KiB |
+| 构建耗时 | 1.47s | 0.62s |
+
+结论：**体积瓶颈是 antd 本身，不是打包器的 tree-shaking**。证据：
+
+- 深路径导入 vs barrel 导入：480.6 KiB vs 480.6 KiB，一个字节都不差
+- 单组件地板价：无 antd 0.7 KiB、ConfigProvider 81.5、Button 130.8、Segmented 88.0、Image 153.9、Card 280.6、Typography 270.1
+- antd v5 是 CSS-in-JS，样式引擎和主题 token 是运行时，必须进 JS
+
+本项目源码只有 5.6 KiB。要压体积应该从"少用 antd 组件"入手，换打包器没有用。
+
+
 
 **关键约束**：`react` 与 `react-dom` 通过 `dsh.client.external` 向宿主模块表申请，**不打进产物**。打包第二份 React 会让 antd 的 hooks 落在另一个 React 实例上，直接崩。构建后检查过：产物里 `require("react")` 出现 269 次、`require("react-dom")` 7 次，没有任何内联的 React 源码。
 
