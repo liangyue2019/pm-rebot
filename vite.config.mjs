@@ -8,6 +8,11 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   esbuild: { jsx: 'transform' },
+  // 库模式不会替换 process.env.NODE_ENV；浏览器里没有 process，
+  // 残留的引用会在模块加载时抛 ReferenceError，导致插件静默失效。
+  define: {
+    'process.env.NODE_ENV': '"production"',
+  },
   build: {
     lib: {
       entry: 'src/client/index.tsx',

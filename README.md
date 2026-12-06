@@ -121,7 +121,26 @@ QQBOT_CLIENT_SECRET=你的AppSecret
 | --- | --- | --- | --- |
 | 手写 JS（零依赖） | 12 KiB | — | — |
 | antd 全量（Card + Typography 等） | 494.7 KiB | 161.4 KiB | 134.0 KiB |
-| 去掉 Card / Typography，卡片手写 | **253.5 KiB** | **83.0 KiB** | **69.6 KiB** |
+| 去掉 Card / Typography，卡片手写 | 253.5 KiB | 83.0 KiB | 69.6 KiB |
+| 修正 `process.env` 替换后（dev 分支被摇掉） | **233.3 KiB** | **77.4 KiB** | **65.2 KiB** |
+
+### 构建陷阱：Vite 库模式的 `process.env.NODE_ENV`
+
+Vite 的库模式**故意不替换** `process.env.NODE_ENV`（留给使用方决定）。antd 与 rc-* 里有 89 处 `process.env.NODE_ENV !== 'production'` 之类的判断，浏览器没有 `process`，模块加载时直接抛 `ReferenceError` —— 表现不是报错弹窗，而是**插件静默失效**：`apply` 从不执行，侧栏入口凭空消失。
+
+必须在 `vite.config.mjs` 显式声明：
+
+```js
+define: { 'process.env.NODE_ENV': '"production"' }
+```
+
+`build.mjs` 因此加了两道守卫，任何一条不满足就直接让构建失败：
+
+1. 产物里出现 `process.env` → 报错
+2. 产物 `require` 了未声明 external 的模块 → 报错
+
+另外：用 Node 模拟模块表测产物时，**要把 `process` 参数置为 undefined**，否则 Node 自带 `process`，测试会假通过。
+
 
 结论：**体积的决定因素是用了多少个 antd 组件，不是打包器**。证据：
 
