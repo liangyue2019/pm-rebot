@@ -56,6 +56,10 @@ export interface ClientContext {
   layout?: {
     selectPanel?: (panel: string | null) => void
   }
+  /** 可选读取另一个客户端服务；服务未挂载时返回 undefined。 */
+  get?: <T = unknown>(name: string) => T | undefined
+  /** 可选：等待依赖就绪后再回调（Cordis 的 inject）。 */
+  inject?: (deps: string[], callback: (scoped: ClientContext) => void) => (() => void) | void
 }
 
 export type IssueKind = 'bug' | 'optimization' | 'question' | 'other'

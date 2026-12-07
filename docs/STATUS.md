@@ -95,3 +95,37 @@ git push                # 仓库级 core.sshCommand 已指向系统 ssh
 已验证：Config 被 Host 识别（`status: schema`）、空配置与非法枚举的校验行为、15/15 测试通过、网关 ready。
 未验证：配置页的视觉与保存交互（需要刷新页面后人工确认）。
 
+## 关键约束：设置表单只显示 volatile 字段
+
+截图确认过一次「此插件的配置暂时不可编辑（Host 未暴露可写字段）」。根因在
+`@deepseek-ai/dsh-settings/src/schema.ts` 的 `volatileForm()`：
+
+```js
+export function volatileForm(schema) {
+  if (schema.meta.volatile) return plainSchema(schema)
+  if (schema.type === 'object') { /* 递归 .dict，只保留子字段里能组成表单的 */ }
+  return undefined            // ← 普通标量字段
+}
+```
+
+`settings.describe()` 对返回 `undefined` 的行直接 `return []`。也就是说：
+
+- **只有声明了 `.volatile()` 的字段会出现在设置表单里**，普通字段既不可见也不可写；
+- 表单命名空间 `ns` = Loader entry 的 `options.id`（即行 id `qq-bot`，不是 `include:qq-bot`）；
+- volatile 字段在 `apply` 拿到的 config 里是 `{ get() }` 引用（cosmokit 的
+  `Symbol.for('cosmokit.volatile.write')` 协议），必须解包后才能当普通值用。
+
+对应实现：
+- `Config` 里给要能在线改的字段加了 `.volatile()`；`apiBase` / `tokenUrl` / `intents` / `issueRoute`
+  刻意**不**加（路由与网关在激活时固定，在线改不生效，不该假装能改）。
+- `resolveConfig` 用 `unwrapVolatile()` 解包；`apply` 里 `config` 是 `let`，并订阅
+  `settings/document-updated` 重新解析，所以热更新对闭包立即生效。
+- `ConfigPanel` 只渲染 `form.state.value` 里存在的字段，避免对未投影字段写回空值。
+
+## 入口
+
+- 侧边栏 **⚙️ 机器人设置**（`qq-bot-settings`）：与问题面板并列，读同一个
+  `configForms.get('qq-bot')` 表单，是最显眼的入口。
+- 插件管理页 **Plugins → 本插件 → 行标题（带 ›）**：官方入口，同一份表单。
+
+

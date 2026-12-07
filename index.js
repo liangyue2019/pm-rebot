@@ -42,9 +42,9 @@ const MAX_PASSIVE_REPLIES = 5
  * 凭据优先级仍是 config > 进程环境变量 > .env（见 resolveConfig）。
  */
 export const Config = Schema.object({
-  appId: Schema.string().default('')
+  appId: Schema.string().default('').volatile()
     .description('QQ 机器人 AppID。留空则依次读取环境变量 QQBOT_APP_ID 与 .env 文件。'),
-  clientSecret: Schema.string().role('secret').default('')
+  clientSecret: Schema.string().role('secret').default('').volatile()
     .description('QQ 机器人 AppSecret。留空则依次读取 QQBOT_CLIENT_SECRET 与 .env 文件。'),
   apiBase: Schema.string().default(DEFAULT_API_BASE)
     .description('QQ 开放平台 API 基址，通常不需要改。'),
@@ -53,42 +53,43 @@ export const Config = Schema.object({
   intents: Schema.natural().default(DEFAULT_INTENTS)
     .description('网关订阅的事件位图。默认 1<<25（群与单聊 @ 消息）。'),
 
-  agentPreset: Schema.string().default('')
+  agentPreset: Schema.string().default('').volatile()
     .description('可选：群会话使用的 Agent preset id。留空则用默认 preset。'),
-  workspace: Schema.string().default('')
+  workspace: Schema.string().default('').volatile()
     .description('可选：群会话的工作目录。留空则用 DSH 的默认目录。'),
-  provider: Schema.string().default('')
+  provider: Schema.string().default('').volatile()
     .description('可选：覆盖群会话的模型 provider。'),
-  model: Schema.string().default('')
+  model: Schema.string().default('').volatile()
     .description('可选：覆盖群会话的模型 id。'),
 
-  allowedGroups: Schema.array(Schema.string()).default([])
+  allowedGroups: Schema.array(Schema.string()).default([]).volatile()
     .description('群 openid 白名单；留空表示不限制。'),
-  respondToC2C: Schema.boolean().default(true)
+  respondToC2C: Schema.boolean().default(true).volatile()
     .description('是否响应单聊消息。'),
-  maxReplyChars: Schema.natural().min(50).default(1500)
+  maxReplyChars: Schema.natural().min(50).default(1500).volatile()
     .description('单条回复的最大字符数，超出会被截断。'),
-  runTimeoutSeconds: Schema.natural().min(30).default(600)
+  runTimeoutSeconds: Schema.natural().min(30).default(600).volatile()
     .description('一轮 agent 运行的超时秒数。'),
-  sessionIdleMinutes: Schema.natural().default(120)
+  sessionIdleMinutes: Schema.natural().default(120).volatile()
     .description('会话空闲多少分钟后释放；0 表示不主动释放。'),
-  maxSessions: Schema.natural().min(1).default(20)
+  maxSessions: Schema.natural().min(1).default(20).volatile()
     .description('同时保留的 Agent 会话上限。'),
-  enableTools: Schema.boolean().default(true)
+  enableTools: Schema.boolean().default(true).volatile()
     .description('群会话是否可以使用工具（关掉则纯聊天）。'),
-  replyPrefix: Schema.string().default('')
+  replyPrefix: Schema.string().default('').volatile()
     .description('每条回复的前缀文案，留空不带前缀。'),
 
-  issueMode: Schema.boolean().default(true)
+  issueMode: Schema.boolean().default(true).volatile()
     .description('是否把群消息判定为问题并记录到问题面板。'),
-  defaultReply: Schema.string().default('')
+  defaultReply: Schema.string().default('').volatile()
     .description('未判定为问题时的默认回复；留空使用内置文案。'),
-  issueKinds: Schema.array(Schema.string()).default(['bug', 'optimization'])
+  issueKinds: Schema.array(Schema.string()).default(['bug', 'optimization']).volatile()
     .description('允许记录的问题类型。'),
-  issueStorePath: Schema.string().default('')
+  issueStorePath: Schema.string().default('').volatile()
     .description('问题库文件路径；留空使用默认位置。'),
+  // issueRoute 不声明 volatile：HTTP 路由只在激活时注册一次，在线改动不会生效。
   issueRoute: Schema.string().default('/qq-bot/issues')
-    .description('问题面板读取数据用的 HTTP 路由。'),
+    .description('问题面板读取数据用的 HTTP 路由（改动需要重载插件）。'),
 
   autoFix: Schema.object({
     enabled: Schema.boolean().default(false)
@@ -119,7 +120,7 @@ export const Config = Schema.object({
       .description('每个问题的工作区根目录；留空使用默认位置。'),
     maxConcurrent: Schema.natural().min(1).default(1)
       .description('同时运行的流水线数量上限。'),
-  }).description('自动修复流水线：从问题记录到分析、复现、修复、提交 PR。'),
+  }).volatile().description('自动修复流水线：从问题记录到分析、复现、修复、提交 PR。'),
 })
 
 
@@ -283,13 +284,37 @@ function readDotEnv() {
 }
 
 /**
+ * cosmokit 的 volatile 引用协议：`{ get(), [write](value) }`。
+ * 用 `Symbol.for` 取同一个符号，跨包副本也能识别，因此本插件不需要 import cosmokit。
+ */
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+/**
+ * 把 volatile 配置引用解包成当前快照值。
+ *
+ * `export const Config` 里声明了 `.volatile()` 的字段，在传给 `apply` 的 config 中是
+ * `{ get() }` 引用而不是普通值；只有解包后才能用 `str()` / `int()` 处理。
+ * @param {unknown} value 配置字段原值。
+ * @returns {unknown} 当前值，或原值（非 volatile 字段）。
+ */
+function unwrapVolatile(value) {
+  if (typeof value !== 'object' || value === null) return value
+  if (!(VOLATILE_WRITE in value)) return value
+  return value.get()
+}
+
+/**
  * 读取插件配置并补齐默认值。
  * 凭据优先级：config > 进程环境变量 > 同目录 .env（逐字段判定）。
  * @param {Record<string, unknown> | undefined} raw 插件行的 config。
  * @returns {object} 归一化后的配置。
  */
 function resolveConfig(raw) {
-  const config = raw ?? {}
+  const source = raw ?? {}
+  // volatile 字段是引用对象，先解包成当前快照，后面的归一化只处理普通值。
+  const config = Object.fromEntries(
+    Object.entries(source).map(([key, value]) => [key, unwrapVolatile(value)]),
+  )
   const env = globalThis.process?.env ?? {}
   const dotenv = readDotEnv()
   const configAppId = str(config.appId)
@@ -878,7 +903,17 @@ class QqGateway {
  * @param {Record<string, unknown>} [rawConfig] 插件行的 config。
  */
 export function apply(ctx, rawConfig) {
-  const config = resolveConfig(rawConfig)
+  let config = resolveConfig(rawConfig)
+  // 设置页能编辑的只有声明了 .volatile() 的字段。保存后重新解析一次配置：
+  // 下面所有闭包读的都是这个 `config` 绑定，因此热更新立即生效。
+  // 例外：appId / clientSecret（QqApi 在激活时已持有旧的配置对象）与 issueRoute（路由只注册一次）
+  // 需要重载插件，改动后会在日志里提示。
+  const settingsNs = str(ctx.fiber?.entry?.options?.id) || 'qq-bot'
+  ctx.on?.('settings/document-updated', (ns) => {
+    if (str(ns) !== settingsNs) return
+    config = resolveConfig(rawConfig)
+    log(ctx, 'info', '配置已热更新；appId / clientSecret / issueRoute 的改动需要重载插件')
+  })
   if (config.appId.length === 0 || config.clientSecret.length === 0) {
     log(ctx, 'warn', '未配置 appId / clientSecret，插件保持待配置状态（不会连接 QQ）')
     return

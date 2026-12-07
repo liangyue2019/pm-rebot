@@ -38,14 +38,14 @@ const GROUPS: GroupSpec[] = [
         label: 'AppID',
         type: 'text',
         placeholder: '留空则读 QQBOT_APP_ID 或 .env',
-        hint: '优先级：这里填的 > 进程环境变量 > .env 文件。',
+        hint: '优先级：这里填的 > 进程环境变量 > .env 文件。改动需要重载插件生效。',
       },
       {
         path: 'clientSecret',
         label: 'AppSecret',
         type: 'secret',
         placeholder: '留空则读 QQBOT_CLIENT_SECRET 或 .env',
-        hint: '凭据会以明文写进 profile 的 cordis.patch.yml；更稳妥的做法仍然是用 .env。',
+        hint: '会以明文写进 profile 的 cordis.patch.yml，更稳妥的做法仍然是用 .env。改动需要重载插件生效。',
       },
     ],
   },
@@ -289,6 +289,15 @@ export default function ConfigPanel(props: RowConfigProps) {
   const values = snapshot.value ?? {}
   const disabled = !snapshot.writable
 
+  // Host 只投影「volatile」字段，表单里出现的就是能在线改的那些；
+  // 没出现在快照里的字段（如 apiBase / intents / issueRoute）不渲染，避免写回空值。
+  const sections = GROUPS
+    .map((group) => ({
+      title: group.title,
+      fields: group.fields.filter((field) => readPath(values, field.path) !== undefined),
+    }))
+    .filter((group) => group.fields.length > 0)
+
   /** 未改动时读宿主值，改动后读草稿。 */
   const valueOf = (path: string): unknown =>
     Object.prototype.hasOwnProperty.call(draft, path) ? draft[path] : readPath(values, path)
@@ -334,7 +343,10 @@ export default function ConfigPanel(props: RowConfigProps) {
   return (
     <ConfigProvider {...CONFIG_PROVIDER_PROPS}>
       <div style={{ fontSize: 13, lineHeight: 1.5 }}>
-        {GROUPS.map((group) => (
+        {sections.length === 0 ? (
+          <p style={hintStyle}>Host 没有投影出任何可在线的字段。请确认插件已重载、且该行的 Config 声明了 .volatile() 字段。</p>
+        ) : null}
+        {sections.map((group) => (
           <section key={group.title} style={{ marginBottom: 20 }}>
             <h4 style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-color-text-primary, #1a202c)' }}>
               {group.title}
