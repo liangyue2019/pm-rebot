@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Empty, Image, Segmented, Space, Spin, Tag } from 'antd'
-import type { Board, Issue, IssueKind, IssueSeverity, IssueStatus } from './types'
+import SettingsDrawer from './SettingsDrawer'
+import type { Board, ClientContext, Issue, IssueKind, IssueSeverity, IssueStatus } from './types'
 
 const ISSUE_ROUTE = '/qq-bot/issues'
 const REFRESH_MS = 15_000
@@ -108,11 +109,12 @@ function IssueCard({ issue }: { issue: Issue }) {
 }
 
 /** 面板正文。 */
-export default function IssuePanel({ onClose }: { onClose?: () => void }) {
+export default function IssuePanel({ onClose, ctx }: { onClose?: () => void; ctx?: ClientContext }) {
   const [board, setBoard] = useState<Board | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -163,8 +165,11 @@ export default function IssuePanel({ onClose }: { onClose?: () => void }) {
         <Muted>共 {counts.all} 条</Muted>
         <span style={{ flex: 1 }} />
         <Button size="small" onClick={() => void load()} loading={loading}>刷新</Button>
+        <Button size="small" onClick={() => setSettingsOpen(true)}>设置</Button>
         {onClose ? <Button size="small" onClick={onClose}>返回对话</Button> : null}
       </div>
+
+      <SettingsDrawer ctx={ctx} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
 
       <Segmented
         options={segments}

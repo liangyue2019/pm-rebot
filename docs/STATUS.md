@@ -124,8 +124,8 @@ export function volatileForm(schema) {
 
 ## 入口
 
-- 侧边栏 **⚙️ 机器人设置**（`qq-bot-settings`）：与问题面板并列，读同一个
-  `configForms.get('qq-bot')` 表单，是最显眼的入口。
+- **问题面板右上角「设置」按钮 → 右侧抽屉**（推荐入口）：抽屉里就是同一份配置表单，
+  数据来自客户端 `configForms.get('qq-bot')`；关闭抽屉不影响面板轮询。
 - 插件管理页 **Plugins → 本插件 → 行标题（带 ›）**：官方入口，同一份表单。
 
 
