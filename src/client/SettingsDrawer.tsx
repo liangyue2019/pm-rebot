@@ -1,12 +1,15 @@
 /**
- * 「机器人设置」右侧抽屉：从问题面板右上角的设置按钮打开。
+ * 「机器人设置」右侧抽屉：从问题面板右上角的齿轮按钮打开。
  *
  * 数据来自客户端 `configForms` 服务（Host settings 文档的投影），与插件管理页里
  * `plugins.row.config` 用的是同一份表单和同一个写入通道，只是入口不同。
- * 服务或命名空间拿不到时只渲染提示，不影响问题面板本身。
+ *
+ * 关闭按钮用自己的节点（`closable={false}` + 自绘标题栏），并额外留一个底部「关闭」，
+ * 避免依赖 antd 内置的 × 在宿主页面里的可点性。
  */
-import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { Drawer } from 'antd'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { Button, Drawer } from 'antd'
+import { CloseOutlined } from '@ant-design/icons'
 import ConfigPanel from './ConfigPanel'
 import type { ClientContext, ConfigFormSnapshot, ConfigPageForm } from './types'
 
@@ -50,11 +53,16 @@ function readService(ctx: ClientContext | undefined): ConfigFormsLike | undefine
  * 渲染设置抽屉。
  * @param props.ctx 客户端插件上下文。
  * @param props.open 是否展开。
- * @param props.onClose 关闭回调。
+ * @param props.onClose 关闭回调（由问题面板持有开关状态）。
  */
 export default function SettingsDrawer(props: { ctx?: ClientContext; open: boolean; onClose: () => void }) {
   const { ctx, open, onClose } = props
   const [service, setService] = useState<ConfigFormsLike | undefined>(() => readService(ctx))
+  const [form, setForm] = useState<ConfigFormLike | undefined>(undefined)
+  const [snapshot, setSnapshot] = useState<ConfigFormSnapshot>(LOADING)
+
+  /** 关闭：内部不持有状态，统一交回面板。 */
+  const close = useCallback(() => { onClose() }, [onClose])
 
   useEffect(() => {
     if (!open || service) return
@@ -71,35 +79,54 @@ export default function SettingsDrawer(props: { ctx?: ClientContext; open: boole
     return () => { clearTimeout(timer) }
   }, [ctx, open, service])
 
-  const form = useMemo(() => {
-    if (!service) return undefined
-    try {
-      return service.get(NS)
-    } catch {
-      return undefined
+  useEffect(() => {
+    if (service === undefined) {
+      setForm(undefined)
+      setSnapshot(LOADING)
+      return
     }
+    let instance: ConfigFormLike | undefined
+    try {
+      instance = service.get(NS)
+    } catch {
+      instance = undefined
+    }
+    setForm(instance)
+    if (instance === undefined) {
+      setSnapshot(LOADING)
+      return
+    }
+    setSnapshot(instance.getSnapshot() as ConfigFormSnapshot)
+    const stop = instance.subscribe(() => {
+      setSnapshot(instance!.getSnapshot() as ConfigFormSnapshot)
+    })
+    return () => { stop() }
   }, [service])
 
-  const subscribe = useCallback(
-    (onChange: () => void) => (form ? form.subscribe(onChange) : () => {}),
-    [form],
-  )
-  const getSnapshot = useCallback(() => (form ? form.getSnapshot() : LOADING), [form])
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => LOADING) as ConfigFormSnapshot
-
-  const pageForm: ConfigPageForm | undefined = form
-    ? { state: snapshot, mutate: (ops, revision) => form.mutate(ops, revision) }
-    : undefined
+  const pageForm = useMemo<ConfigPageForm | undefined>(() => (
+    form ? { state: snapshot, mutate: (ops, revision) => form.mutate(ops, revision) } : undefined
+  ), [form, snapshot])
 
   return (
     <Drawer
-      title="机器人设置"
       placement="right"
       width={460}
       open={open}
-      onClose={onClose}
+      onClose={close}
       maskClosable
-      styles={{ body: { padding: '16px 18px 28px' } }}
+      closable={false}
+      styles={{ body: { padding: '4px 18px 28px' } }}
+      title={(
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ flex: 1, fontSize: 14, fontWeight: 600 }}>机器人设置</span>
+          <Button type="text" size="small" icon={<CloseOutlined />} title="关闭" aria-label="关闭" onClick={close} />
+        </div>
+      )}
+      footer={(
+        <div style={{ textAlign: 'right' }}>
+          <Button size="small" onClick={close}>关闭</Button>
+        </div>
+      )}
     >
       <p style={{ ...mutedStyle, margin: '0 0 14px' }}>
         改动即时生效；凭据（AppID / AppSecret）与 HTTP 路由需要重载插件。
