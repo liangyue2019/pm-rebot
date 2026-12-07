@@ -2,10 +2,12 @@
  * QQ 官方机器人 · DeepSeek Harness Host 插件（骨架版）
  *
  * 设计约束（重要）：
- * 1. 本包是「零依赖」的纯 JavaScript Host 插件。工作区里的本地 bundle 无法可靠地
- *    import `@deepseek-ai/*`，所以这里不引入 defineTool / schemastery，
- *    工具定义直接写成运行时的原始 JSON Schema（与 defineTool 编译产物同形），
- *    参数校验在本文件内手工完成。
+ * 1. 工具定义写成运行时的原始 JSON Schema（与 defineTool 编译产物同形），参数校验在本
+ *    文件内手工完成，不引入 `defineTool`。唯一的 `@deepseek-ai/*` 依赖是
+ *    `@deepseek-ai/schemastery`：插件行的 Config 必须是真正的 schemastery schema，
+ *    Loader 才能校验配置，设置页才能拿到字段表（见 `export const Config`）。
+ *    已核实该包发布在 npm（3.19.0），且 Loader 用 `~standard.vendor === 'schemastery'`
+ *    做结构化判定，因此插件自带一份副本即可。
  * 2. 采用 QQ 开放平台的「出站 WebSocket」接入：不需要公网 IP、不需要开放入站端口。
  * 3. 一条 QQ 会话（群 / 单聊）对应一个 DSH Agent 会话，同一会话内的消息串行处理。
  * 4. 这是骨架：配置来自插件行的 config；secret 目前写在 config 里，
@@ -19,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import Schema from '@deepseek-ai/schemastery'
 
 const DEFAULT_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
 const DEFAULT_API_BASE = 'https://api.bot.qq.com'
@@ -26,6 +29,99 @@ const DEFAULT_API_BASE = 'https://api.bot.qq.com'
 const DEFAULT_INTENTS = 1 << 25
 /** 一条被动消息最多可回复的次数（平台限制）。 */
 const MAX_PASSIVE_REPLIES = 5
+
+/**
+ * 插件行的配置 schema。
+ *
+ * 三件事由它决定，缺一不可：
+ * 1. Loader 在激活时校验 `config`，并用默认值补齐缺省字段；
+ * 2. `Config.listConfigs` 能投影出 JSON Schema（agent 可以据此代填）；
+ * 3. 插件管理页据此判定该行「有可编辑字段」，从而给它一个 Configure 入口。
+ *
+ * 所有字段都有默认值，因此空配置 `config: {}` 依然可用。
+ * 凭据优先级仍是 config > 进程环境变量 > .env（见 resolveConfig）。
+ */
+export const Config = Schema.object({
+  appId: Schema.string().default('')
+    .description('QQ 机器人 AppID。留空则依次读取环境变量 QQBOT_APP_ID 与 .env 文件。'),
+  clientSecret: Schema.string().role('secret').default('')
+    .description('QQ 机器人 AppSecret。留空则依次读取 QQBOT_CLIENT_SECRET 与 .env 文件。'),
+  apiBase: Schema.string().default(DEFAULT_API_BASE)
+    .description('QQ 开放平台 API 基址，通常不需要改。'),
+  tokenUrl: Schema.string().default(DEFAULT_TOKEN_URL)
+    .description('获取 access token 的地址，通常不需要改。'),
+  intents: Schema.natural().default(DEFAULT_INTENTS)
+    .description('网关订阅的事件位图。默认 1<<25（群与单聊 @ 消息）。'),
+
+  agentPreset: Schema.string().default('')
+    .description('可选：群会话使用的 Agent preset id。留空则用默认 preset。'),
+  workspace: Schema.string().default('')
+    .description('可选：群会话的工作目录。留空则用 DSH 的默认目录。'),
+  provider: Schema.string().default('')
+    .description('可选：覆盖群会话的模型 provider。'),
+  model: Schema.string().default('')
+    .description('可选：覆盖群会话的模型 id。'),
+
+  allowedGroups: Schema.array(Schema.string()).default([])
+    .description('群 openid 白名单；留空表示不限制。'),
+  respondToC2C: Schema.boolean().default(true)
+    .description('是否响应单聊消息。'),
+  maxReplyChars: Schema.natural().min(50).default(1500)
+    .description('单条回复的最大字符数，超出会被截断。'),
+  runTimeoutSeconds: Schema.natural().min(30).default(600)
+    .description('一轮 agent 运行的超时秒数。'),
+  sessionIdleMinutes: Schema.natural().default(120)
+    .description('会话空闲多少分钟后释放；0 表示不主动释放。'),
+  maxSessions: Schema.natural().min(1).default(20)
+    .description('同时保留的 Agent 会话上限。'),
+  enableTools: Schema.boolean().default(true)
+    .description('群会话是否可以使用工具（关掉则纯聊天）。'),
+  replyPrefix: Schema.string().default('')
+    .description('每条回复的前缀文案，留空不带前缀。'),
+
+  issueMode: Schema.boolean().default(true)
+    .description('是否把群消息判定为问题并记录到问题面板。'),
+  defaultReply: Schema.string().default('')
+    .description('未判定为问题时的默认回复；留空使用内置文案。'),
+  issueKinds: Schema.array(Schema.string()).default(['bug', 'optimization'])
+    .description('允许记录的问题类型。'),
+  issueStorePath: Schema.string().default('')
+    .description('问题库文件路径；留空使用默认位置。'),
+  issueRoute: Schema.string().default('/qq-bot/issues')
+    .description('问题面板读取数据用的 HTTP 路由。'),
+
+  autoFix: Schema.object({
+    enabled: Schema.boolean().default(false)
+      .description('是否允许把问题派给自动修复流水线（尚未接入，先占位）。'),
+    autoDispatch: Schema.union([
+      Schema.const('off'),
+      Schema.const('high-bug'),
+      Schema.const('all'),
+    ]).default('off')
+      .description('自动派单闸门：off 只允许手动，high-bug 只派高优先级 BUG，all 全部。'),
+    repoUrl: Schema.string().default('')
+      .description('要修复的仓库地址（SSH 或 HTTPS）。留空则在运行时从工作目录推导。'),
+    baseBranch: Schema.string().default('')
+      .description('基线分支，默认是 main。留空则读 origin/HEAD。'),
+    tagPattern: Schema.string().default('')
+      .description('已部署版本 tag 的正则；留空取主分支上版本序最新的 tag。'),
+    prMode: Schema.union([
+      Schema.const('gh'),
+      Schema.const('api'),
+      Schema.const('compare-link'),
+    ]).default('compare-link')
+      .description('提交 PR 的方式：gh 命令行、GitHub REST API，或只推送并给出比对链接。'),
+    testCommand: Schema.string().default('')
+      .description('复现与自测用的命令，例如 pnpm test。留空表示没有可跑的测试。'),
+    mirrorDir: Schema.string().default('')
+      .description('远端仓库的本地镜像目录；留空使用默认位置。'),
+    worktreeRoot: Schema.string().default('')
+      .description('每个问题的工作区根目录；留空使用默认位置。'),
+    maxConcurrent: Schema.natural().min(1).default(1)
+      .description('同时运行的流水线数量上限。'),
+  }).description('自动修复流水线：从问题记录到分析、复现、修复、提交 PR。'),
+})
+
 
 /**
  * 按 MIME 或文件名推断扩展名。
@@ -234,6 +330,23 @@ function resolveConfig(raw) {
       : ['bug', 'optimization'],
     issueStorePath: str(config.issueStorePath) || undefined,
     issueRoute: str(config.issueRoute) || '/qq-bot/issues',
+    // 自动修复流水线：这一版只做归一化，供 qq_bot_status 展示并留给后续里程碑使用。
+    autoFix: {
+      enabled: config.autoFix?.enabled === true,
+      autoDispatch: ['off', 'high-bug', 'all'].includes(str(config.autoFix?.autoDispatch))
+        ? str(config.autoFix?.autoDispatch)
+        : 'off',
+      repoUrl: str(config.autoFix?.repoUrl),
+      baseBranch: str(config.autoFix?.baseBranch),
+      tagPattern: str(config.autoFix?.tagPattern),
+      prMode: ['gh', 'api', 'compare-link'].includes(str(config.autoFix?.prMode))
+        ? str(config.autoFix?.prMode)
+        : 'compare-link',
+      testCommand: str(config.autoFix?.testCommand),
+      mirrorDir: str(config.autoFix?.mirrorDir),
+      worktreeRoot: str(config.autoFix?.worktreeRoot),
+      maxConcurrent: int(config.autoFix?.maxConcurrent, 1, 1),
+    },
   }
 }
 

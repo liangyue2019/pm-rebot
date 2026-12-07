@@ -19,11 +19,39 @@ export interface SlotProps {
   t?: (key: string) => string
 }
 
+/** 一次配置写入操作（Host 的 SettingsPathOp 视图）。 */
+export type SettingsPathOp =
+  | { op: 'set'; path: string[]; value: unknown }
+  | { op: 'unset'; path: string[] }
+
+/** 配置表单的快照：Host 已接受的值 + 写入栅栏。 */
+export interface ConfigFormSnapshot {
+  status: 'loading' | 'ready' | 'unavailable'
+  value: Record<string, unknown> | undefined
+  base?: unknown
+  user?: unknown
+  revision: number | undefined
+  writable: boolean
+}
+
+/** 插件管理页交给配置页的表单句柄。 */
+export interface ConfigPageForm {
+  state: ConfigFormSnapshot
+  mutate: (ops: readonly SettingsPathOp[], expectedRevision?: number) => Promise<boolean>
+}
+
+/** `plugins.row.config` 插槽的属性。 */
+export interface RowConfigProps {
+  view: 'summary' | 'page'
+  form?: ConfigPageForm | undefined
+  t?: (key: string) => string
+}
+
 /** Client 侧 Cordis 上下文里我们真正用到的那部分。 */
 export interface ClientContext {
   slots: {
     inject: (slot: string, callback: () => () => void) => () => void
-    register: (options: SlotRegistrationOptions, component: (props: SlotProps) => ReactElement | null) => () => void
+    register: <P>(options: SlotRegistrationOptions, component: (props: P) => ReactElement | null) => () => void
   }
   layout?: {
     selectPanel?: (panel: string | null) => void

@@ -1,0 +1,369 @@
+/**
+ * 插件配置页（注册到插件管理页的 `plugins.row.config`）。
+ *
+ * 宿主只提供数据与写入入口（`form.state` / `form.mutate`），表单本身由插件画。
+ * 为了不把 antd 的 Input / Select / InputNumber 打进客户端包，这里用原生控件，
+ * 只从 antd 取 Button（本来就在包里）。
+ */
+import React, { useState } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
+import { Button } from 'antd'
+import type { RowConfigProps, SettingsPathOp } from './types'
+
+type FieldType = 'text' | 'secret' | 'number' | 'switch' | 'select' | 'lines'
+
+interface FieldSpec {
+  /** 配置路径，点号分隔，相对于插件行 config 的根。 */
+  path: string
+  label: string
+  type: FieldType
+  hint?: string
+  placeholder?: string
+  options?: { value: string; label: string }[]
+}
+
+interface GroupSpec {
+  title: string
+  fields: FieldSpec[]
+}
+
+/** 表单结构：与 index.js 里的 Config schema 一一对应。 */
+const GROUPS: GroupSpec[] = [
+  {
+    title: '凭据',
+    fields: [
+      {
+        path: 'appId',
+        label: 'AppID',
+        type: 'text',
+        placeholder: '留空则读 QQBOT_APP_ID 或 .env',
+        hint: '优先级：这里填的 > 进程环境变量 > .env 文件。',
+      },
+      {
+        path: 'clientSecret',
+        label: 'AppSecret',
+        type: 'secret',
+        placeholder: '留空则读 QQBOT_CLIENT_SECRET 或 .env',
+        hint: '凭据会以明文写进 profile 的 cordis.patch.yml；更稳妥的做法仍然是用 .env。',
+      },
+    ],
+  },
+  {
+    title: '连接与网关',
+    fields: [
+      { path: 'apiBase', label: 'API 基址', type: 'text', hint: '通常不需要改。' },
+      { path: 'tokenUrl', label: 'Token 地址', type: 'text', hint: '通常不需要改。' },
+      { path: 'intents', label: '事件位图', type: 'number', hint: '默认 33554432（群与单聊 @ 消息）。' },
+      { path: 'respondToC2C', label: '响应单聊', type: 'switch' },
+      { path: 'allowedGroups', label: '群白名单', type: 'lines', hint: '一行一个 openid；留空表示不限制。' },
+      { path: 'replyPrefix', label: '回复前缀', type: 'text' },
+    ],
+  },
+  {
+    title: '会话',
+    fields: [
+      { path: 'agentPreset', label: 'Agent preset', type: 'text', hint: '留空用默认 preset。' },
+      { path: 'workspace', label: '工作目录', type: 'text', hint: '留空用 DSH 默认目录。' },
+      { path: 'provider', label: '模型 provider', type: 'text' },
+      { path: 'model', label: '模型 id', type: 'text' },
+      { path: 'maxReplyChars', label: '回复字数上限', type: 'number' },
+      { path: 'runTimeoutSeconds', label: '运行超时（秒）', type: 'number' },
+      { path: 'sessionIdleMinutes', label: '空闲释放（分钟）', type: 'number', hint: '0 表示不主动释放。' },
+      { path: 'maxSessions', label: '会话上限', type: 'number' },
+      { path: 'enableTools', label: '允许使用工具', type: 'switch' },
+    ],
+  },
+  {
+    title: '问题面板',
+    fields: [
+      { path: 'issueMode', label: '记录问题', type: 'switch', hint: '关闭后只聊天，不判定问题。' },
+      { path: 'defaultReply', label: '默认回复', type: 'lines', hint: '未判定为问题时的回复；留空用内置文案。' },
+      { path: 'issueKinds', label: '问题类型', type: 'lines', hint: '一行一个，例如 bug / optimization。' },
+      { path: 'issueStorePath', label: '问题库路径', type: 'text', hint: '留空用默认位置。' },
+      { path: 'issueRoute', label: 'HTTP 路由', type: 'text' },
+    ],
+  },
+  {
+    title: '自动修复流水线',
+    fields: [
+      { path: 'autoFix.enabled', label: '启用', type: 'switch', hint: '尚未接入，先占位。' },
+      {
+        path: 'autoFix.autoDispatch',
+        label: '自动派单',
+        type: 'select',
+        options: [
+          { value: 'off', label: '关闭（只手动）' },
+          { value: 'high-bug', label: '仅高优先级 BUG' },
+          { value: 'all', label: '全部问题' },
+        ],
+      },
+      { path: 'autoFix.repoUrl', label: '仓库地址', type: 'text', placeholder: 'git@github.com:owner/repo.git' },
+      { path: 'autoFix.baseBranch', label: '基线分支', type: 'text', placeholder: '留空读 origin/HEAD（通常 main）' },
+      { path: 'autoFix.tagPattern', label: 'Tag 正则', type: 'text', placeholder: '留空取主分支上版本序最新的 tag' },
+      {
+        path: 'autoFix.prMode',
+        label: 'PR 方式',
+        type: 'select',
+        options: [
+          { value: 'gh', label: 'gh 命令行' },
+          { value: 'api', label: 'GitHub REST API' },
+          { value: 'compare-link', label: '只推送 + 比对链接' },
+        ],
+      },
+      { path: 'autoFix.testCommand', label: '测试命令', type: 'text', placeholder: 'pnpm test', hint: '留空表示没有可跑的测试，复现只能人工。' },
+      { path: 'autoFix.mirrorDir', label: '镜像目录', type: 'text' },
+      { path: 'autoFix.worktreeRoot', label: '工作区根目录', type: 'text' },
+      { path: 'autoFix.maxConcurrent', label: '并发上限', type: 'number' },
+    ],
+  },
+]
+
+/** 按点号路径读取嵌套值。 */
+function readPath(source: unknown, path: string): unknown {
+  return path.split('.').reduce<unknown>((acc, key) => {
+    if (acc === null || acc === undefined || typeof acc !== 'object') return undefined
+    return (acc as Record<string, unknown>)[key]
+  }, source)
+}
+
+/** 列表型字段：一行一个（也接受逗号分隔）。 */
+function asLines(value: unknown): string {
+  return Array.isArray(value) ? value.join('\n') : typeof value === 'string' ? value : ''
+}
+
+/** 文本还原为数组，去掉空行与重复。 */
+function parseLines(text: string): string[] {
+  const items = text
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  return [...new Set(items)]
+}
+
+const labelStyle: CSSProperties = {
+  display: 'block',
+  fontSize: 12,
+  fontWeight: 500,
+  marginBottom: 4,
+  color: 'var(--dsw-alias-color-text-secondary, #4a5568)',
+}
+
+const hintStyle: CSSProperties = {
+  display: 'block',
+  marginTop: 4,
+  fontSize: 12,
+  color: 'var(--dsw-alias-color-text-tertiary, #8b95a5)',
+}
+
+const controlStyle: CSSProperties = {
+  width: '100%',
+  boxSizing: 'border-box',
+  padding: '6px 8px',
+  fontSize: 13,
+  color: 'var(--dsw-alias-color-text-primary, #1a202c)',
+  background: 'var(--dsw-alias-color-bg-primary, #fff)',
+  border: '1px solid var(--dsw-alias-color-border-secondary, #d6dbe3)',
+  borderRadius: 6,
+  outline: 'none',
+}
+
+/** 渲染一行配置项。 */
+function Field(props: {
+  field: FieldSpec
+  value: unknown
+  disabled: boolean
+  onChange: (value: unknown) => void
+}) {
+  const { field, value, disabled, onChange } = props
+  const id = `qq-bot-config-${field.path.replace(/\./g, '-')}`
+
+  let control: ReactNode
+  switch (field.type) {
+    case 'switch':
+      control = (
+        <input
+          id={id}
+          type="checkbox"
+          checked={value === true}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+          style={{ width: 16, height: 16, cursor: disabled ? 'default' : 'pointer' }}
+        />
+      )
+      break
+    case 'select':
+      control = (
+        <select
+          id={id}
+          value={typeof value === 'string' ? value : ''}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          style={controlStyle}
+        >
+          {field.options?.map((option) => (
+            <option key={option.value} value={option.value}>{option.label}</option>
+          ))}
+        </select>
+      )
+      break
+    case 'number':
+      control = (
+        <input
+          id={id}
+          type="number"
+          value={typeof value === 'number' ? value : ''}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))}
+          style={controlStyle}
+        />
+      )
+      break
+    case 'lines':
+      control = (
+        <textarea
+          id={id}
+          rows={Math.min(6, Math.max(2, asLines(value).split('\n').length))}
+          value={asLines(value)}
+          disabled={disabled}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(parseLines(event.target.value))}
+          style={{ ...controlStyle, resize: 'vertical', fontFamily: 'inherit' }}
+        />
+      )
+      break
+    case 'secret':
+    case 'text':
+    default:
+      control = (
+        <input
+          id={id}
+          type={field.type === 'secret' ? 'password' : 'text'}
+          value={typeof value === 'string' ? value : ''}
+          disabled={disabled}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(event.target.value)}
+          style={controlStyle}
+        />
+      )
+      break
+  }
+
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <label htmlFor={id} style={labelStyle}>{field.label}</label>
+      {control}
+      {field.hint ? <span style={hintStyle}>{field.hint}</span> : null}
+    </div>
+  )
+}
+
+/**
+ * 插件配置页：`view === 'summary'` 时给一行说明，否则渲染表单。
+ * @param props 宿主传入的视图与表单句柄。
+ */
+export default function ConfigPanel(props: RowConfigProps) {
+  const { view, form } = props
+  const [draft, setDraft] = useState<Record<string, unknown>>({})
+  const [status, setStatus] = useState<'idle' | 'saving' | 'ok' | 'error'>('idle')
+  const [detail, setDetail] = useState('')
+
+  if (view === 'summary') {
+    return <span>QQ 官方机器人：群内问题记录与面板，以及自动修复流水线的配置入口。</span>
+  }
+  if (!form) {
+    return <span style={hintStyle}>此插件的配置暂时不可编辑（Host 未暴露可写字段）。</span>
+  }
+
+  const snapshot = form.state
+  if (snapshot.status === 'loading') {
+    return <span style={hintStyle}>正在读取配置…</span>
+  }
+  if (snapshot.status === 'unavailable') {
+    return <span style={hintStyle}>当前客户端无法访问该配置命名空间。</span>
+  }
+
+  const values = snapshot.value ?? {}
+  const disabled = !snapshot.writable
+
+  /** 未改动时读宿主值，改动后读草稿。 */
+  const valueOf = (path: string): unknown =>
+    Object.prototype.hasOwnProperty.call(draft, path) ? draft[path] : readPath(values, path)
+
+  const edit = (path: string, value: unknown) => {
+    setStatus('idle')
+    setDraft((previous) => ({ ...previous, [path]: value }))
+  }
+
+  const dirtyPaths = GROUPS.flatMap((group) => group.fields)
+    .map((field) => field.path)
+    .filter((path) => Object.prototype.hasOwnProperty.call(draft, path))
+
+  const save = async () => {
+    if (dirtyPaths.length === 0 || !form) return
+    const ops: SettingsPathOp[] = dirtyPaths.map((path) => ({
+      op: 'set',
+      path: path.split('.'),
+      value: draft[path],
+    }))
+    setStatus('saving')
+    try {
+      const accepted = await form.mutate(ops, snapshot.revision)
+      if (accepted) {
+        setStatus('ok')
+        setDetail(`已保存 ${ops.length} 项`)
+      } else {
+        setStatus('error')
+        setDetail('Host 拒绝了这次写入，请检查取值')
+      }
+    } catch (error) {
+      setStatus('error')
+      setDetail(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const discard = () => {
+    setDraft({})
+    setStatus('idle')
+    setDetail('')
+  }
+
+  return (
+    <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+      {GROUPS.map((group) => (
+        <section key={group.title} style={{ marginBottom: 20 }}>
+          <h4 style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-color-text-primary, #1a202c)' }}>
+            {group.title}
+          </h4>
+          {group.fields.map((field) => (
+            <Field
+              key={field.path}
+              field={field}
+              value={valueOf(field.path)}
+              disabled={disabled || status === 'saving'}
+              onChange={(value) => edit(field.path, value)}
+            />
+          ))}
+        </section>
+      ))}
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingTop: 4 }}>
+        <Button
+          type="primary"
+          size="small"
+          disabled={disabled || status === 'saving' || dirtyPaths.length === 0}
+          onClick={() => { void save() }}
+        >
+          {status === 'saving' ? '保存中…' : `保存${dirtyPaths.length > 0 ? `（${dirtyPaths.length}）` : ''}`}
+        </Button>
+        <Button size="small" disabled={status === 'saving' || dirtyPaths.length === 0} onClick={discard}>
+          撤销
+        </Button>
+        {detail ? (
+          <span style={{ fontSize: 12, color: status === 'error' ? '#c53030' : '#2f855a' }}>{detail}</span>
+        ) : (
+          <span style={hintStyle}>改动会在保存后生效；非 volatile 字段会让插件重启一次。</span>
+        )}
+      </div>
+    </div>
+  )
+}

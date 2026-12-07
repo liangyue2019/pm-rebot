@@ -72,3 +72,23 @@ node build.mjs          # 构建（需先 pnpm install）
 node test/smoke.mjs     # 测试
 git push                # 仓库级 core.sshCommand 已指向系统 ssh
 ```
+
+## 配置层（新增）
+
+- `index.js` 导出 `export const Config`（schemastery 3.19.0）。Loader 据此校验插件行的 `config` 并补默认值，
+  `Config.listConfigs` 能投影出 JSON Schema（实测 `status: schema`）。
+- 前端配置页 `src/client/ConfigPanel.tsx` 注册到插件管理页的 `plugins.row.config`，
+  key = `@local/dsh-plugin-qq-bot#qq-bot`。入口：**Plugins → 本插件 → qq-bot 行 → 配置**。
+- 表单用原生 `<input>/<select>/<textarea>` + antd `Button`，避免把 Input/Select/InputNumber 打进包
+  （面板产物 233 → 241 KiB）。
+- 保存走 `form.mutate(ops, revision)`。字段**没有**用 `.volatile()`，所以保存会重启插件、网关短暂重连。
+- 新增配置分区 `autoFix.*`（流水线占位，见 `docs/AUTO-FIX-DESIGN.md` §6）；目前只被 `resolveConfig`
+  归一化，还没有消费者。
+- `clientSecret` 在 schema 里标了 `.role('secret')`（投影为 `x-cordis.role = "secret"`），但仍会明文写进
+  profile 的 `cordis.patch.yml`；长期仍应迁到 `ctx.credentials`。
+- 新增运行依赖 `@deepseek-ai/schemastery@3.19.0`：npm 上有发布，且 Loader 用 `~standard.vendor`
+  做结构化判定，所以插件自带副本不会与宿主冲突。
+
+已验证：Config 被 Host 识别（`status: schema`）、空配置与非法枚举的校验行为、15/15 测试通过、网关 ready。
+未验证：配置页的视觉与保存交互（需要刷新页面后人工确认）。
+
