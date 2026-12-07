@@ -79,8 +79,11 @@ git push                # 仓库级 core.sshCommand 已指向系统 ssh
   `Config.listConfigs` 能投影出 JSON Schema（实测 `status: schema`）。
 - 前端配置页 `src/client/ConfigPanel.tsx` 注册到插件管理页的 `plugins.row.config`，
   key = `@local/dsh-plugin-qq-bot#qq-bot`。入口：**Plugins → 本插件 → qq-bot 行 → 配置**。
-- 表单用原生 `<input>/<select>/<textarea>` + antd `Button`，避免把 Input/Select/InputNumber 打进包
-  （面板产物 233 → 241 KiB）。
+- 表单用 antd `Input` / `Input.Password` / `Input.TextArea` / `Select` / `InputNumber` / `Switch`，
+  外层自带 `ConfigProvider`（zhCN + 与面板一致的色板；本包的 antd 是内置的，拿不到宿主的 Provider）。
+  代价：面板产物 233 → **477 KiB**（rc-select / rc-input-number 及其图标占大头）。
+- `vite.config.mjs` 的 `define` 除 `process.env.NODE_ENV` 外，还必须替换裸 `process.env`
+  （个别 rc-* 依赖留着 `typeof process < "u" && process.env` 的死代码，否则构建守卫会拒绝产物）。
 - 保存走 `form.mutate(ops, revision)`。字段**没有**用 `.volatile()`，所以保存会重启插件、网关短暂重连。
 - 新增配置分区 `autoFix.*`（流水线占位，见 `docs/AUTO-FIX-DESIGN.md` §6）；目前只被 `resolveConfig`
   归一化，还没有消费者。

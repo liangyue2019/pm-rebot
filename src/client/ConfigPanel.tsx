@@ -7,7 +7,8 @@
  */
 import React, { useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import { Button } from 'antd'
+import { Button, ConfigProvider, Input, InputNumber, Select, Switch } from 'antd'
+import zhCN from 'antd/locale/zh_CN'
 import type { RowConfigProps, SettingsPathOp } from './types'
 
 type FieldType = 'text' | 'secret' | 'number' | 'switch' | 'select' | 'lines'
@@ -155,17 +156,11 @@ const hintStyle: CSSProperties = {
   color: 'var(--dsw-alias-color-text-tertiary, #8b95a5)',
 }
 
-const controlStyle: CSSProperties = {
-  width: '100%',
-  boxSizing: 'border-box',
-  padding: '6px 8px',
-  fontSize: 13,
-  color: 'var(--dsw-alias-color-text-primary, #1a202c)',
-  background: 'var(--dsw-alias-color-bg-primary, #fff)',
-  border: '1px solid var(--dsw-alias-color-border-secondary, #d6dbe3)',
-  borderRadius: 6,
-  outline: 'none',
-}
+/** 配置页自己的主题：与问题面板保持一致（本包的 antd 是随包内置的，拿不到宿主 ConfigProvider）。 */
+const CONFIG_PROVIDER_PROPS = {
+  locale: zhCN,
+  theme: { token: { colorPrimary: '#2b6cb0', borderRadius: 6 } },
+} as const
 
 /** 渲染一行配置项。 */
 function Field(props: {
@@ -181,68 +176,77 @@ function Field(props: {
   switch (field.type) {
     case 'switch':
       control = (
-        <input
+        <Switch
           id={id}
-          type="checkbox"
+          size="small"
           checked={value === true}
           disabled={disabled}
-          onChange={(event) => onChange(event.target.checked)}
-          style={{ width: 16, height: 16, cursor: disabled ? 'default' : 'pointer' }}
+          onChange={(checked) => onChange(checked)}
         />
       )
       break
     case 'select':
       control = (
-        <select
+        <Select
           id={id}
-          value={typeof value === 'string' ? value : ''}
+          size="small"
+          style={{ width: '100%' }}
+          value={typeof value === 'string' ? value : undefined}
+          options={field.options}
           disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          style={controlStyle}
-        >
-          {field.options?.map((option) => (
-            <option key={option.value} value={option.value}>{option.label}</option>
-          ))}
-        </select>
+          placeholder={field.placeholder}
+          onChange={(next) => onChange(next)}
+        />
       )
       break
     case 'number':
       control = (
-        <input
+        <InputNumber
           id={id}
-          type="number"
-          value={typeof value === 'number' ? value : ''}
+          size="small"
+          style={{ width: '100%' }}
+          value={typeof value === 'number' ? value : null}
           disabled={disabled}
-          onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))}
-          style={controlStyle}
+          placeholder={field.placeholder}
+          onChange={(next) => onChange(next ?? undefined)}
         />
       )
       break
     case 'lines':
       control = (
-        <textarea
+        <Input.TextArea
           id={id}
-          rows={Math.min(6, Math.max(2, asLines(value).split('\n').length))}
+          size="small"
+          autoSize={{ minRows: 2, maxRows: 6 }}
           value={asLines(value)}
           disabled={disabled}
           placeholder={field.placeholder}
           onChange={(event) => onChange(parseLines(event.target.value))}
-          style={{ ...controlStyle, resize: 'vertical', fontFamily: 'inherit' }}
         />
       )
       break
     case 'secret':
-    case 'text':
-    default:
       control = (
-        <input
+        <Input.Password
           id={id}
-          type={field.type === 'secret' ? 'password' : 'text'}
+          size="small"
           value={typeof value === 'string' ? value : ''}
           disabled={disabled}
           placeholder={field.placeholder}
           onChange={(event) => onChange(event.target.value)}
-          style={controlStyle}
+        />
+      )
+      break
+    case 'text':
+    default:
+      control = (
+        <Input
+          id={id}
+          size="small"
+          value={typeof value === 'string' ? value : ''}
+          disabled={disabled}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(event.target.value)}
         />
       )
       break
@@ -328,42 +332,44 @@ export default function ConfigPanel(props: RowConfigProps) {
   }
 
   return (
-    <div style={{ fontSize: 13, lineHeight: 1.5 }}>
-      {GROUPS.map((group) => (
-        <section key={group.title} style={{ marginBottom: 20 }}>
-          <h4 style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-color-text-primary, #1a202c)' }}>
-            {group.title}
-          </h4>
-          {group.fields.map((field) => (
-            <Field
-              key={field.path}
-              field={field}
-              value={valueOf(field.path)}
-              disabled={disabled || status === 'saving'}
-              onChange={(value) => edit(field.path, value)}
-            />
-          ))}
-        </section>
-      ))}
+    <ConfigProvider {...CONFIG_PROVIDER_PROPS}>
+      <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+        {GROUPS.map((group) => (
+          <section key={group.title} style={{ marginBottom: 20 }}>
+            <h4 style={{ margin: '0 0 10px', fontSize: 13, fontWeight: 600, color: 'var(--dsw-alias-color-text-primary, #1a202c)' }}>
+              {group.title}
+            </h4>
+            {group.fields.map((field) => (
+              <Field
+                key={field.path}
+                field={field}
+                value={valueOf(field.path)}
+                disabled={disabled || status === 'saving'}
+                onChange={(value) => edit(field.path, value)}
+              />
+            ))}
+          </section>
+        ))}
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingTop: 4 }}>
-        <Button
-          type="primary"
-          size="small"
-          disabled={disabled || status === 'saving' || dirtyPaths.length === 0}
-          onClick={() => { void save() }}
-        >
-          {status === 'saving' ? '保存中…' : `保存${dirtyPaths.length > 0 ? `（${dirtyPaths.length}）` : ''}`}
-        </Button>
-        <Button size="small" disabled={status === 'saving' || dirtyPaths.length === 0} onClick={discard}>
-          撤销
-        </Button>
-        {detail ? (
-          <span style={{ fontSize: 12, color: status === 'error' ? '#c53030' : '#2f855a' }}>{detail}</span>
-        ) : (
-          <span style={hintStyle}>改动会在保存后生效；非 volatile 字段会让插件重启一次。</span>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingTop: 4 }}>
+          <Button
+            type="primary"
+            size="small"
+            disabled={disabled || status === 'saving' || dirtyPaths.length === 0}
+            onClick={() => { void save() }}
+          >
+            {status === 'saving' ? '保存中…' : `保存${dirtyPaths.length > 0 ? `（${dirtyPaths.length}）` : ''}`}
+          </Button>
+          <Button size="small" disabled={status === 'saving' || dirtyPaths.length === 0} onClick={discard}>
+            撤销
+          </Button>
+          {detail ? (
+            <span style={{ fontSize: 12, color: status === 'error' ? '#c53030' : '#2f855a' }}>{detail}</span>
+          ) : (
+            <span style={hintStyle}>改动会在保存后生效；非 volatile 字段会让插件重启一次。</span>
+          )}
+        </div>
       </div>
-    </div>
+    </ConfigProvider>
   )
 }

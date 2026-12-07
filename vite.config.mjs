@@ -10,8 +10,12 @@ export default defineConfig({
   esbuild: { jsx: 'transform' },
   // 库模式不会替换 process.env.NODE_ENV；浏览器里没有 process，
   // 残留的引用会在模块加载时抛 ReferenceError，导致插件静默失效。
+  // 除 NODE_ENV 外，个别 rc-* 依赖还留着裸 `process.env`（形如
+  // `typeof process < "u" && process.env` 的死代码），一并替换成对象字面量：
+  // 两种替换顺序（先长键/先短键）结果都正确。
   define: {
     'process.env.NODE_ENV': '"production"',
+    'process.env': '({ NODE_ENV: "production" })',
   },
   build: {
     lib: {
