@@ -52,11 +52,7 @@ const GROUPS: GroupSpec[] = [
   {
     title: '连接与网关',
     fields: [
-      { path: 'apiBase', label: 'API 基址', type: 'text', hint: '通常不需要改。' },
-      { path: 'tokenUrl', label: 'Token 地址', type: 'text', hint: '通常不需要改。' },
-      { path: 'intents', label: '事件位图', type: 'number', hint: '默认 33554432（群与单聊 @ 消息）。' },
-      { path: 'respondToC2C', label: '响应单聊', type: 'switch' },
-      { path: 'allowedGroups', label: '群白名单', type: 'lines', hint: '一行一个 openid；留空表示不限制。' },
+      { path: 'allowedGroups', label: '群白名单', type: 'lines', hint: '一行一个 group_openid；留空表示不限制。' },
       { path: 'replyPrefix', label: '回复前缀', type: 'text' },
     ],
   },

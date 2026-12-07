@@ -64,8 +64,10 @@ export const Config = Schema.object({
 
   allowedGroups: Schema.array(Schema.string()).default([]).volatile()
     .description('群 openid 白名单；留空表示不限制。'),
-  respondToC2C: Schema.boolean().default(true).volatile()
-    .description('是否响应单聊消息。'),
+  // 单聊（C2C）暂不开放：默认关闭，且不声明 volatile（设置页不提供该开关）。
+  // 需要临时启用时，在 profile 的 cordis.patch.yml 里写 respondToC2C: true 并重载插件。
+  respondToC2C: Schema.boolean().default(false)
+    .description('是否响应单聊（C2C）消息。当前默认关闭，暂未在设置页开放。'),
   maxReplyChars: Schema.natural().min(50).default(1500).volatile()
     .description('单条回复的最大字符数，超出会被截断。'),
   runTimeoutSeconds: Schema.natural().min(30).default(600).volatile()

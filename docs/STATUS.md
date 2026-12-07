@@ -91,6 +91,9 @@ git push                # 仓库级 core.sshCommand 已指向系统 ssh
   profile 的 `cordis.patch.yml`；长期仍应迁到 `ctx.credentials`。
 - 新增运行依赖 `@deepseek-ai/schemastery@3.19.0`：npm 上有发布，且 Loader 用 `~standard.vendor`
   做结构化判定，所以插件自带副本不会与宿主冲突。
+- **单聊（C2C）暂不开放**：`respondToC2C` 默认 `false`，且不声明 volatile，因此设置页里看不到这个开关；
+  群里 `allowedGroups` 之外的消息同样静默丢弃。需要临时启用单聊时，在 profile 的
+  `cordis.patch.yml` 里写 `respondToC2C: true` 并重载插件。
 
 已验证：Config 被 Host 识别（`status: schema`）、空配置与非法枚举的校验行为、15/15 测试通过、网关 ready。
 未验证：配置页的视觉与保存交互（需要刷新页面后人工确认）。
