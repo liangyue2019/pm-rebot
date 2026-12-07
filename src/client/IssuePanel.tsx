@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Empty, Image, Segmented, Space, Spin, Tag } from 'antd'
+import { SettingOutlined } from '@ant-design/icons'
 import SettingsDrawer from './SettingsDrawer'
 import type { Board, ClientContext, Issue, IssueKind, IssueSeverity, IssueStatus } from './types'
 
@@ -109,7 +110,7 @@ function IssueCard({ issue }: { issue: Issue }) {
 }
 
 /** 面板正文。 */
-export default function IssuePanel({ onClose, ctx }: { onClose?: () => void; ctx?: ClientContext }) {
+export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
   const [board, setBoard] = useState<Board | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -165,8 +166,14 @@ export default function IssuePanel({ onClose, ctx }: { onClose?: () => void; ctx
         <Muted>共 {counts.all} 条</Muted>
         <span style={{ flex: 1 }} />
         <Button size="small" onClick={() => void load()} loading={loading}>刷新</Button>
-        <Button size="small" onClick={() => setSettingsOpen(true)}>设置</Button>
-        {onClose ? <Button size="small" onClick={onClose}>返回对话</Button> : null}
+        <Button
+          size="small"
+          type="text"
+          icon={<SettingOutlined />}
+          title="设置"
+          aria-label="设置"
+          onClick={() => setSettingsOpen(true)}
+        />
       </div>
 
       <SettingsDrawer ctx={ctx} open={settingsOpen} onClose={() => setSettingsOpen(false)} />

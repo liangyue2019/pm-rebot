@@ -34,16 +34,8 @@ function PanelIcon({ size = 18, active }: SlotProps) {
 }
 
 const plugin = {
-  inject: ['slots', 'layout'],
+  inject: ['slots'],
   apply(ctx: ClientContext) {
-    const closePanel = () => {
-      try {
-        ctx.layout?.selectPanel?.(null)
-      } catch {
-        // 面板未选中时忽略。
-      }
-    }
-
     ctx.slots.inject('main', () => ctx.slots.register(
       { name: 'main', key: PANEL_ID },
       () => (
@@ -51,7 +43,7 @@ const plugin = {
           locale={zhCN}
           theme={{ token: { colorPrimary: '#2b6cb0', borderRadius: 6 } }}
         >
-          <IssuePanel onClose={closePanel} ctx={ctx} />
+          <IssuePanel ctx={ctx} />
         </ConfigProvider>
       ),
     ))
