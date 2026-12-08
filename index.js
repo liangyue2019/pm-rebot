@@ -319,6 +319,25 @@ function maskUrlSecrets(text) {
 }
 
 /**
+ * SSH 地址探测时该用的 ssh 程序：Windows 上 Git 自带的 ssh 常常读不到
+ * OpenSSH 的密钥（`Permission denied (publickey)`），而系统 OpenSSH 可以。
+ *
+ * 只有在这些条件下才覆盖：地址是 SSH 形式、平台是 Windows、系统 OpenSSH 存在、
+ * 且用户没有自己指定 `GIT_SSH_COMMAND` / `GIT_SSH`。
+ * @param {string} url 仓库地址。
+ * @returns {Record<string, string> | undefined} 传给 execFile 的 env。
+ */
+function gitEnvFor(url) {
+  if (!/^(ssh:\/\/|git@)/i.test(url)) return undefined
+  const env = globalThis.process?.env ?? {}
+  if (str(env.GIT_SSH_COMMAND) || str(env.GIT_SSH)) return undefined
+  if (globalThis.process?.platform !== 'win32') return undefined
+  const systemSsh = 'C:/Windows/System32/OpenSSH/ssh.exe'
+  if (!existsSync(systemSsh)) return undefined
+  return { ...env, GIT_SSH_COMMAND: systemSsh }
+}
+
+/**
  * 用 `git ls-remote` 探测远端仓库：可达性、基线分支、tag 情况。
  * 只做只读操作，不落盘；地址不经过 shell，因此没有命令注入面。
  * @param {string} repoUrl 仓库地址（https / ssh / git@）。
@@ -334,8 +353,14 @@ function probeRemoteRepo(repoUrl, baseBranch) {
   if (!/^(https?:\/\/|ssh:\/\/|git@)/i.test(url)) {
     return Promise.resolve({ ok: false, message: '仓库地址需要以 https://、ssh:// 或 git@ 开头' })
   }
+  const env = gitEnvFor(url)
   const git = (args) => new Promise((resolve, reject) => {
-    execFile('git', args, { timeout: 20_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile('git', args, {
+      timeout: 20_000,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+      ...env ? { env } : {},
+    }, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(str(stderr).trim() || error.message))
         return
@@ -354,7 +379,14 @@ function probeRemoteRepo(repoUrl, baseBranch) {
     try {
       heads = await git(['ls-remote', '--heads', '--', url])
     } catch (error) {
-      return { ok: false, message: `无法访问仓库：${maskUrlSecrets(error.message)}` }
+      const raw = maskUrlSecrets(error.message)
+      const authFailure = /publickey|permission denied|authentication failed|could not read username/i.test(raw)
+      const hint = authFailure
+        ? (/^(ssh:\/\/|git@)/i.test(url)
+          ? '（SSH 认证失败：确认这台机器的密钥已加到该仓库；也可以改用 https 地址）'
+          : '（认证失败：私有仓库需要 token，或改用 SSH 地址）')
+        : ''
+      return { ok: false, message: `无法访问仓库：${raw}${hint}` }
     }
     const branches = refs(heads, 'refs/heads/')
     const base = str(baseBranch).trim() || 'main'
