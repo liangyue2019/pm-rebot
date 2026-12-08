@@ -11,7 +11,7 @@ import { Button, ConfigProvider, Input, InputNumber, Select, Switch } from 'antd
 import zhCN from 'antd/locale/zh_CN'
 import type { RowConfigProps, SettingsPathOp } from './types'
 
-type FieldType = 'text' | 'secret' | 'number' | 'switch' | 'select' | 'lines'
+type FieldType = 'text' | 'secret' | 'number' | 'switch' | 'select' | 'lines' | 'paragraph'
 
 interface FieldSpec {
   /** 配置路径，点号分隔，相对于插件行 config 的根。 */
@@ -60,9 +60,11 @@ const GROUPS: GroupSpec[] = [
     title: '问题面板',
     fields: [
       { path: 'issueMode', label: '记录问题', type: 'switch', hint: '关闭后只聊天，不判定问题。' },
-      { path: 'defaultReply', label: '默认回复', type: 'lines', hint: '未判定为问题时的回复；留空用内置文案。' },
+      { path: 'provider', label: '大模型 provider', type: 'text', placeholder: '留空用 DSH 当前默认模型', hint: '分类用的模型；与 id 成对填写才生效。' },
+      { path: 'model', label: '大模型 id', type: 'text', placeholder: '例如 deepseek-flash', hint: '改动即时生效。' },
+      { path: 'defaultReply', label: '默认回复', type: 'paragraph', hint: '未判定为问题时的回复；清空后回退到内置文案。' },
       { path: 'issueKinds', label: '问题类型', type: 'lines', hint: '一行一个，例如 bug / optimization。' },
-      { path: 'issueStorePath', label: '问题库路径', type: 'text', hint: '留空用默认位置。' },
+      { path: 'issueStorePath', label: '问题库路径', type: 'text', hint: '留空用 DSH_HOME/qq-bot/issues.json。' },
       { path: 'issueRoute', label: 'HTTP 路由', type: 'text' },
     ],
   },
@@ -204,6 +206,19 @@ function Field(props: {
           disabled={disabled}
           placeholder={field.placeholder}
           onChange={(event) => onChange(parseLines(event.target.value))}
+        />
+      )
+      break
+    case 'paragraph':
+      control = (
+        <Input.TextArea
+          id={id}
+          size="small"
+          autoSize={{ minRows: 3, maxRows: 8 }}
+          value={typeof value === 'string' ? value : ''}
+          disabled={disabled}
+          placeholder={field.placeholder}
+          onChange={(event) => onChange(event.target.value)}
         />
       )
       break

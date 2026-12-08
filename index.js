@@ -29,6 +29,8 @@ const DEFAULT_API_BASE = 'https://api.bot.qq.com'
 const DEFAULT_INTENTS = 1 << 25
 /** 一条被动消息最多可回复的次数（平台限制）。 */
 const MAX_PASSIVE_REPLIES = 5
+/** 判定为「不是需要登记的问题」时的默认回复；同时是设置页 defaultReply 的默认值。 */
+const DEFAULT_NOT_ISSUE_REPLY = '我暂时没看出需要登记的问题。可以说说具体现象、期望结果或复现步骤，我再帮你记进问题面板。'
 
 /**
  * 插件行的配置 schema。
@@ -53,15 +55,16 @@ export const Config = Schema.object({
   intents: Schema.natural().default(DEFAULT_INTENTS)
     .description('网关订阅的事件位图。默认 1<<25（群与单聊 @ 消息）。'),
 
-  // 以下四项只在「聊天模式」和新会话创建时有用，不进入设置表单（不能在线的字段不声明 volatile）。
+  // agentPreset / workspace 只在新会话创建时使用（且只在聊天模式有意义），不进入设置表单。
   agentPreset: Schema.string().default('')
     .description('可选：群会话使用的 Agent preset id。留空则用默认 preset。改动需重载插件。'),
   workspace: Schema.string().default('')
     .description('可选：群会话的工作目录。留空则用 DSH 的默认目录。改动需重载插件。'),
-  provider: Schema.string().default('')
-    .description('可选：覆盖分类与聊天使用的模型 provider。改动需重载插件。'),
-  model: Schema.string().default('')
-    .description('可选：覆盖分类与聊天使用的模型 id。改动需重载插件。'),
+  // provider / model 每次分类与聊天都会重新读取，可热更新，放在设置页的「问题面板」组里。
+  provider: Schema.string().default('').volatile()
+    .description('大模型 provider。留空则用 DSH 当前默认模型。改动即时生效。'),
+  model: Schema.string().default('').volatile()
+    .description('大模型 id，与 provider 成对填写才生效。留空则用 DSH 当前默认模型。改动即时生效。'),
 
   allowedGroups: Schema.array(Schema.string()).default([]).volatile()
     .description('群 openid 白名单；留空表示不限制。'),
@@ -84,8 +87,8 @@ export const Config = Schema.object({
 
   issueMode: Schema.boolean().default(true).volatile()
     .description('是否把群消息判定为问题并记录到问题面板。'),
-  defaultReply: Schema.string().default('').volatile()
-    .description('未判定为问题时的默认回复；留空使用内置文案。'),
+  defaultReply: Schema.string().default(DEFAULT_NOT_ISSUE_REPLY).volatile()
+    .description('未判定为问题时的默认回复。清空后回退到内置文案。'),
   issueKinds: Schema.array(Schema.string()).default(['bug', 'optimization']).volatile()
     .description('允许记录的问题类型。'),
   issueStorePath: Schema.string().default('').volatile()
@@ -205,7 +208,6 @@ export function refineVerdict(verdict, text, hasVisual) {
   }
 }
 /** 判定为“不是需要登记的问题”时的默认回复。 */
-const DEFAULT_NOT_ISSUE_REPLY = '我暂时没看出需要登记的问题。可以说说具体现象、期望结果或复现步骤，我再帮你记进问题面板。'
 /** 分类器超时（毫秒）；一次 JSON 判断不需要更久。 */
 const CLASSIFY_TIMEOUT_MS = 25_000
 /** 问题类型的中文名。 */
