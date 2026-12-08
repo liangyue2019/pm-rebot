@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -306,6 +307,80 @@ function unwrapVolatile(value) {
   if (typeof value !== 'object' || value === null) return value
   if (!(VOLATILE_WRITE in value)) return value
   return value.get()
+}
+
+/**
+ * 抹掉错误信息里的 URL 凭据（https://user:token@host）。
+ * @param {unknown} text 原始文本。
+ * @returns {string}
+ */
+function maskUrlSecrets(text) {
+  return str(text).replace(/\/\/[^/@\s]+@/g, '//***@').slice(0, 400)
+}
+
+/**
+ * 用 `git ls-remote` 探测远端仓库：可达性、基线分支、tag 情况。
+ * 只做只读操作，不落盘；地址不经过 shell，因此没有命令注入面。
+ * @param {string} repoUrl 仓库地址（https / ssh / git@）。
+ * @param {string} baseBranch 期望的基线分支。
+ * @returns {Promise<{ ok: boolean, message: string, details?: object }>}
+ */
+function probeRemoteRepo(repoUrl, baseBranch) {
+  const url = str(repoUrl).trim()
+  if (url.length === 0) return Promise.resolve({ ok: false, message: '仓库地址为空' })
+  if (url.startsWith('-') || /\s/.test(url) || url.includes('--upload-pack')) {
+    return Promise.resolve({ ok: false, message: '仓库地址格式不合法' })
+  }
+  if (!/^(https?:\/\/|ssh:\/\/|git@)/i.test(url)) {
+    return Promise.resolve({ ok: false, message: '仓库地址需要以 https://、ssh:// 或 git@ 开头' })
+  }
+  const git = (args) => new Promise((resolve, reject) => {
+    execFile('git', args, { timeout: 20_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(str(stderr).trim() || error.message))
+        return
+      }
+      resolve(str(stdout))
+    })
+  })
+  const refs = (output, prefix) => output
+    .split('\n')
+    .map((line) => line.split('\t')[1] ?? '')
+    .filter((ref) => ref.startsWith(prefix) && !ref.endsWith('^{}'))
+    .map((ref) => ref.slice(prefix.length))
+
+  return (async () => {
+    let heads
+    try {
+      heads = await git(['ls-remote', '--heads', '--', url])
+    } catch (error) {
+      return { ok: false, message: `无法访问仓库：${maskUrlSecrets(error.message)}` }
+    }
+    const branches = refs(heads, 'refs/heads/')
+    const base = str(baseBranch).trim() || 'main'
+    const hasBase = branches.includes(base)
+    let tagCount = 0
+    let latestTag = ''
+    try {
+      const tags = await git(['ls-remote', '--tags', '--', url])
+      const names = refs(tags, 'refs/tags/')
+      tagCount = names.length
+      names.sort((left, right) => left.localeCompare(right, undefined, { numeric: true }))
+      latestTag = names[names.length - 1] ?? ''
+    } catch {
+      // tag 读不到不影响可达性结论。
+    }
+    const parts = [
+      `${branches.length} 个分支`,
+      hasBase ? `基线 ${base} 存在` : `找不到基线 ${base}（如 ${branches.slice(0, 5).join('、') || '无'}）`,
+      tagCount > 0 ? `${tagCount} 个 tag，最新 ${latestTag}` : '没有任何 tag',
+    ]
+    return {
+      ok: hasBase,
+      message: parts.join('；'),
+      details: { branches: branches.length, baseBranch: base, hasBase, tagCount, latestTag },
+    }
+  })()
 }
 
 /**
@@ -1465,6 +1540,41 @@ export function apply(ctx, rawConfig) {
           })
         } catch {
           return new Response('not found', { status: 404 })
+        }
+      },
+    }))
+    // 设置页的「测试连接」：只读探测仓库可达性、基线分支与 tag，不落盘。
+    // 用 handler 而不是 resource：resource 只应答 GET/HEAD，POST 会被 405 拦掉。
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/qq-bot/autofix/check',
+      handler: async (req, res) => {
+        const send = (status, payload) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        }
+        if (req.method !== 'POST') {
+          send(405, { ok: false, message: '只接受 POST' })
+          return
+        }
+        let body = {}
+        try {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          body = {}
+        }
+        try {
+          send(200, await probeRemoteRepo(
+            body?.repoUrl ?? config.autoFix.repoUrl,
+            body?.baseBranch ?? config.autoFix.baseBranch,
+          ))
+        } catch (error) {
+          send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
         }
       },
     }))

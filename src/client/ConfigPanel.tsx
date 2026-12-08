@@ -269,6 +269,7 @@ export default function ConfigPanel(props: RowConfigProps) {
   const [draft, setDraft] = useState<Record<string, unknown>>({})
   const [status, setStatus] = useState<'idle' | 'saving' | 'ok' | 'error'>('idle')
   const [detail, setDetail] = useState('')
+  const [probe, setProbe] = useState<{ state: 'idle' | 'running' | 'ok' | 'fail'; text: string }>({ state: 'idle', text: '' })
 
   if (view === 'summary') {
     return <span>QQ 官方机器人：群内问题记录与面板，以及自动修复流水线的配置入口。</span>
@@ -348,6 +349,28 @@ export default function ConfigPanel(props: RowConfigProps) {
     ? { 'autoFix.repoUrl': '启用流水线时必须填写仓库地址' }
     : {}
   const invalid = Object.keys(fieldErrors).length > 0
+  const repoUrlFilled = typeof repoUrl === 'string' && repoUrl.trim().length > 0
+
+  /** 用草稿里的地址探测远端仓库（Host 侧跑 git ls-remote，只读）。 */
+  const testRepo = async () => {
+    if (!repoUrlFilled) return
+    setProbe({ state: 'running', text: '正在测试…' })
+    try {
+      const response = await fetch('/qq-bot/autofix/check', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          repoUrl: String(repoUrl).trim(),
+          baseBranch: typeof valueOf('autoFix.baseBranch') === 'string' ? valueOf('autoFix.baseBranch') : '',
+        }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json() as { ok?: boolean; message?: string }
+      setProbe({ state: data.ok === true ? 'ok' : 'fail', text: data.message ?? '' })
+    } catch (error) {
+      setProbe({ state: 'fail', text: error instanceof Error ? error.message : String(error) })
+    }
+  }
 
   return (
     <ConfigProvider {...CONFIG_PROVIDER_PROPS}>
@@ -361,14 +384,37 @@ export default function ConfigPanel(props: RowConfigProps) {
               {group.title}
             </h4>
             {group.fields.map((field) => (
-              <Field
-                key={field.path}
-                field={field}
-                value={valueOf(field.path)}
-                disabled={disabled || status === 'saving'}
-                error={fieldErrors[field.path]}
-                onChange={(value) => edit(field.path, value)}
-              />
+              <React.Fragment key={field.path}>
+                <Field
+                  field={field}
+                  value={valueOf(field.path)}
+                  disabled={disabled || status === 'saving'}
+                  error={fieldErrors[field.path]}
+                  onChange={(value) => edit(field.path, value)}
+                />
+                {field.path === 'autoFix.repoUrl' && repoUrlFilled ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '-6px 0 14px' }}>
+                    <Button
+                      size="small"
+                      loading={probe.state === 'running'}
+                      disabled={probe.state === 'running'}
+                      onClick={() => { void testRepo() }}
+                    >
+                      测试连接
+                    </Button>
+                    {probe.text ? (
+                      <span
+                        style={{
+                          fontSize: 12,
+                          color: probe.state === 'ok' ? '#2f855a' : probe.state === 'fail' ? '#c53030' : '#8b95a5',
+                        }}
+                      >
+                        {probe.text}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </React.Fragment>
             ))}
           </section>
         ))}
