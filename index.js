@@ -111,8 +111,14 @@ export const Config = Schema.object({
       .description('要修复的仓库地址（SSH 或 HTTPS）。启用流水线（enabled）时必填。'),
     baseBranch: Schema.string().default('')
       .description('基线分支，默认是 main。留空则读 origin/HEAD。'),
+    deployRef: Schema.union([
+      Schema.const('latest-tag'),
+      Schema.const('latest-commit'),
+      Schema.const('tag-pattern'),
+    ]).default('latest-tag')
+      .description('代码来源版本。latest-tag=主分支最新 tag（默认）；latest-commit=主分支最新提交；tag-pattern=按正则匹配最新的 tag。'),
     tagPattern: Schema.string().default('')
-      .description('已部署版本 tag 的正则；留空取主分支上版本序最新的 tag。'),
+      .description('tag-pattern 模式使用的正则，例如 ^v\\d+\\.\\d+\\.\\d+$。该模式下必填。'),
     prMode: Schema.union([
       Schema.const('gh'),
       Schema.const('api'),
@@ -365,6 +371,34 @@ function decodeOutput(buffer) {
 }
 
 /**
+ * 按语义化版本比较两个 tag 名，非版本号形式的 tag 退回自然序比较。
+ *
+ * 比 `localeCompare(numeric)` 多两件事：允许 `v` 前缀；同一版本里正式版排在
+ * 预发布版之后（`v1.2.0` > `v1.2.0-rc.1`），这也是「部署版本」应有的语义。
+ * @param {string} left 左值。
+ * @param {string} right 右值。
+ * @returns {number}
+ */
+function compareTags(left, right) {
+  const parse = (name) => {
+    const matched = /^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$/.exec(name)
+    if (!matched) return undefined
+    return { nums: matched[1].split('.').map(Number), pre: matched[2] ?? '' }
+  }
+  const a = parse(left)
+  const b = parse(right)
+  if (!a || !b) return left.localeCompare(right, undefined, { numeric: true })
+  for (let index = 0; index < Math.max(a.nums.length, b.nums.length); index += 1) {
+    const delta = (a.nums[index] ?? 0) - (b.nums[index] ?? 0)
+    if (delta !== 0) return delta
+  }
+  if (a.pre === b.pre) return 0
+  if (a.pre === '') return 1
+  if (b.pre === '') return -1
+  return a.pre.localeCompare(b.pre, undefined, { numeric: true })
+}
+
+/**
  * 探测用的子进程环境。
  *
  * 除了原样继承进程环境外，只做两件事：
@@ -404,13 +438,14 @@ async function withOneRetry(operation) {
 }
 
 /**
- * 用 `git ls-remote` 探测远端仓库：可达性、基线分支、tag 情况。
+ * 用 `git ls-remote` 探测远端仓库：可达性、基线分支、以及**按当前策略解析出的版本**。
  * 只做只读操作，不落盘；地址不经过 shell，因此没有命令注入面。
  * @param {string} repoUrl 仓库地址（https / ssh / git@）。
  * @param {string} baseBranch 期望的基线分支。
+ * @param {{ deployRef?: string, tagPattern?: string }} [policy] 版本来源策略。
  * @returns {Promise<{ ok: boolean, message: string, details?: object }>}
  */
-function probeRemoteRepo(repoUrl, baseBranch) {
+function probeRemoteRepo(repoUrl, baseBranch, policy = {}) {
   const url = str(repoUrl).trim()
   if (url.length === 0) return Promise.resolve({ ok: false, message: '仓库地址为空' })
   if (url.startsWith('-') || /\s/.test(url) || url.includes('--upload-pack')) {
@@ -461,26 +496,77 @@ function probeRemoteRepo(repoUrl, baseBranch) {
     const branches = refs(heads, 'refs/heads/')
     const base = str(baseBranch).trim() || 'main'
     const hasBase = branches.includes(base)
+    const baseLine = heads.split('\n').find((line) => line.endsWith(`\trefs/heads/${base}`))
+    const baseSha = baseLine ? baseLine.split('\t')[0].slice(0, 8) : ''
+
     let tagCount = 0
-    let latestTag = ''
+    let tagNames = []
     try {
       const tags = await git(['ls-remote', '--tags', '--', url], env)
-      const names = refs(tags, 'refs/tags/')
-      tagCount = names.length
-      names.sort((left, right) => left.localeCompare(right, undefined, { numeric: true }))
-      latestTag = names[names.length - 1] ?? ''
+      tagNames = refs(tags, 'refs/tags/')
+      tagCount = tagNames.length
+      tagNames.sort(compareTags)
     } catch {
       // tag 读不到不影响可达性结论。
     }
+    const latestTag = tagNames[tagNames.length - 1] ?? ''
+
+    // 按策略解析「代码来源版本」。这是流水线真正要用的那个值。
+    const mode = ['latest-tag', 'latest-commit', 'tag-pattern'].includes(str(policy.deployRef))
+      ? str(policy.deployRef)
+      : 'latest-tag'
+    const pattern = str(policy.tagPattern).trim()
+    let matcher
+    if (mode === 'tag-pattern') {
+      try {
+        matcher = new RegExp(pattern)
+      } catch {
+        return { ok: false, message: `tag 正则无法编译：${pattern}` }
+      }
+    }
+    let resolvedRef = ''
+    let resolvedKind = ''
+    let versionNote = ''
+    if (!hasBase) {
+      versionNote = `基线 ${base} 不存在，无法确定版本`
+    } else if (mode === 'latest-commit') {
+      resolvedRef = baseSha
+      resolvedKind = 'commit'
+    } else {
+      const candidates = mode === 'tag-pattern'
+        ? tagNames.filter((name) => matcher.test(name))
+        : tagNames
+      if (candidates.length === 0) {
+        versionNote = mode === 'tag-pattern'
+          ? `没有匹配 ${pattern} 的 tag`
+          : '没有任何 tag（可改用 latest-commit，或先打 tag）'
+      } else {
+        resolvedRef = candidates[candidates.length - 1]
+        resolvedKind = 'tag'
+      }
+    }
+
     const parts = [
       `${branches.length} 个分支`,
       hasBase ? `基线 ${base} 存在` : `找不到基线 ${base}（如 ${branches.slice(0, 5).join('、') || '无'}）`,
-      tagCount > 0 ? `${tagCount} 个 tag，最新 ${latestTag}` : '没有任何 tag',
-    ]
+      resolvedKind === 'tag' ? `版本 ${resolvedRef}（${mode}）`
+        : resolvedKind === 'commit' ? `版本 ${resolvedRef}（主分支最新提交）`
+          : versionNote,
+      mode === 'latest-commit' ? '' : (tagCount > 0 ? `共 ${tagCount} 个 tag` : ''),
+    ].filter(Boolean)
     return {
-      ok: hasBase,
+      ok: hasBase && resolvedKind !== '',
       message: parts.join('；'),
-      details: { branches: branches.length, baseBranch: base, hasBase, tagCount, latestTag },
+      details: {
+        branches: branches.length,
+        baseBranch: base,
+        hasBase,
+        tagCount,
+        latestTag,
+        deployRef: mode,
+        resolvedKind,
+        resolvedRef,
+      },
     }
   })()
 }
@@ -545,6 +631,9 @@ function resolveConfig(raw) {
         : 'off',
       repoUrl: str(config.autoFix?.repoUrl),
       baseBranch: str(config.autoFix?.baseBranch),
+      deployRef: ['latest-tag', 'latest-commit', 'tag-pattern'].includes(str(config.autoFix?.deployRef))
+        ? str(config.autoFix?.deployRef)
+        : 'latest-tag',
       tagPattern: str(config.autoFix?.tagPattern),
       prMode: ['gh', 'api', 'compare-link'].includes(str(config.autoFix?.prMode))
         ? str(config.autoFix?.prMode)
@@ -1674,6 +1763,10 @@ export function apply(ctx, rawConfig) {
           send(200, await probeRemoteRepo(
             body?.repoUrl ?? config.autoFix.repoUrl,
             body?.baseBranch ?? config.autoFix.baseBranch,
+            {
+              deployRef: body?.deployRef ?? config.autoFix.deployRef,
+              tagPattern: body?.tagPattern ?? config.autoFix.tagPattern,
+            },
           ))
         } catch (error) {
           send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })

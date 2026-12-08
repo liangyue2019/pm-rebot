@@ -21,6 +21,8 @@ interface FieldSpec {
   hint?: string
   placeholder?: string
   options?: { value: string; label: string }[]
+  /** 仅在另一个字段等于某值时显示（条件展示，不改变存储）。 */
+  visibleWhen?: { path: string; equals: string }
 }
 
 interface GroupSpec {
@@ -84,7 +86,25 @@ const GROUPS: GroupSpec[] = [
       },
       { path: 'autoFix.repoUrl', label: '仓库地址', type: 'text', placeholder: 'git@github.com:owner/repo.git' },
       { path: 'autoFix.baseBranch', label: '基线分支', type: 'text', placeholder: '留空读 origin/HEAD（通常 main）' },
-      { path: 'autoFix.tagPattern', label: 'Tag 正则', type: 'text', placeholder: '留空取主分支上版本序最新的 tag' },
+      {
+        path: 'autoFix.deployRef',
+        label: '版本来源',
+        type: 'select',
+        options: [
+          { value: 'latest-tag', label: '主分支最新 tag（默认）' },
+          { value: 'latest-commit', label: '主分支最新提交' },
+          { value: 'tag-pattern', label: '按 tag 正则匹配' },
+        ],
+        hint: '决定从哪个版本切出工作区。',
+      },
+      {
+        path: 'autoFix.tagPattern',
+        label: 'Tag 正则',
+        type: 'text',
+        placeholder: '例如 ^v\\d+\\.\\d+\\.\\d+$',
+        visibleWhen: { path: 'autoFix.deployRef', equals: 'tag-pattern' },
+        hint: '只在「按 tag 正则匹配」时生效，取匹配到的最新一个。',
+      },
       {
         path: 'autoFix.prMode',
         label: 'PR 方式',
@@ -291,10 +311,15 @@ export default function ConfigPanel(props: RowConfigProps) {
 
   // Host 只投影「volatile」字段，表单里出现的就是能在线改的那些；
   // 没出现在快照里的字段（如 apiBase / intents / issueRoute）不渲染，避免写回空值。
+  // visibleWhen 只是条件展示，字段本身照常存储。
   const sections = GROUPS
     .map((group) => ({
       title: group.title,
-      fields: group.fields.filter((field) => readPath(values, field.path) !== undefined),
+      fields: group.fields.filter((field) => (
+        readPath(values, field.path) !== undefined
+        && (field.visibleWhen === undefined
+          || readPath(values, field.visibleWhen.path) === field.visibleWhen.equals)
+      )),
     }))
     .filter((group) => group.fields.length > 0)
 
@@ -340,14 +365,18 @@ export default function ConfigPanel(props: RowConfigProps) {
     setDetail('')
   }
 
-  // 条件必填：启用自动修复流水线时，仓库地址不能为空。
+  // 条件必填：启用自动修复流水线时仓库地址不能为空；选「按 tag 正则」时正则不能为空。
   const repoUrl = valueOf('autoFix.repoUrl')
+  const tagPattern = valueOf('autoFix.tagPattern')
   const autoFixEnabled = valueOf('autoFix.enabled') === true
   const repoUrlMissing = autoFixEnabled
     && (typeof repoUrl !== 'string' || repoUrl.trim().length === 0)
-  const fieldErrors: Record<string, string> = repoUrlMissing
-    ? { 'autoFix.repoUrl': '启用流水线时必须填写仓库地址' }
-    : {}
+  const tagPatternMissing = valueOf('autoFix.deployRef') === 'tag-pattern'
+    && (typeof tagPattern !== 'string' || tagPattern.trim().length === 0)
+  const fieldErrors: Record<string, string> = {
+    ...repoUrlMissing ? { 'autoFix.repoUrl': '启用流水线时必须填写仓库地址' } : {},
+    ...tagPatternMissing ? { 'autoFix.tagPattern': '选择「按 tag 正则匹配」时必须填写正则' } : {},
+  }
   const invalid = Object.keys(fieldErrors).length > 0
   const repoUrlFilled = typeof repoUrl === 'string' && repoUrl.trim().length > 0
 
@@ -362,6 +391,8 @@ export default function ConfigPanel(props: RowConfigProps) {
         body: JSON.stringify({
           repoUrl: String(repoUrl).trim(),
           baseBranch: typeof valueOf('autoFix.baseBranch') === 'string' ? valueOf('autoFix.baseBranch') : '',
+          deployRef: typeof valueOf('autoFix.deployRef') === 'string' ? valueOf('autoFix.deployRef') : 'latest-tag',
+          tagPattern: typeof tagPattern === 'string' ? tagPattern : '',
         }),
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
