@@ -1698,13 +1698,338 @@ export function apply(ctx, rawConfig) {
     return `已登记 ${label} #${issue.id}（优先级${level}）：${issue.title}`
   }
 
+  // ── M1：只读分析流水线 ─────────────────────────────────────────
+  /** 流水线本地根目录：缓存仓库 + 每个问题的只读工作区。 */
+  function autofixRoot() {
+    const home = str(globalThis.process?.env?.DSH_HOME) || join(homedir(), '.dsh')
+    return join(home, 'qq-bot', 'autofix')
+  }
+
+  /**
+   * 把仓库地址压成安全的目录名。
+   * @param {string} url 仓库地址。
+   * @returns {string}
+   */
+  function repoSlug(url) {
+    const slug = str(url)
+      .replace(/\.git$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(-80)
+    return slug.length > 0 ? slug : 'repo'
+  }
+
+  /**
+   * 执行一条 git 命令：不经过 shell，环境与「测试连接」一致（同一套 ssh 处理）。
+   * @param {string[]} args git 参数。
+   * @param {string} cwd 工作目录。
+   * @returns {Promise<string>}
+   */
+  async function runGit(args, cwd) {
+    const env = await probeEnv(config.autoFix.repoUrl)
+    return new Promise((resolve, reject) => {
+      execFile('git', args, {
+        cwd,
+        timeout: 180_000,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+        encoding: 'buffer',
+        env,
+      }, (error, stdout, stderr) => {
+        if (error) {
+          const detail = decodeOutput(stderr).trim().slice(0, 500) || error.message
+          reject(new Error(`git ${args[0]} 失败：${detail}`))
+          return
+        }
+        resolve(decodeOutput(stdout))
+      })
+    })
+  }
+
+  /**
+   * 同步缓存仓库：不存在就浅检出克隆，存在就 fetch 更新。
+   * @returns {Promise<string>} 缓存仓库目录。
+   */
+  async function syncRepoCache() {
+    const dir = join(autofixRoot(), 'repos', repoSlug(config.autoFix.repoUrl))
+    // 普通克隆的 HEAD 在 <dir>/.git/HEAD，不在 <dir>/HEAD；用 .git 判断是否已克隆。
+    if (existsSync(join(dir, '.git'))) {
+      await runGit(['fetch', '--tags', '--force', '--prune', 'origin'], dir)
+      return dir
+    }
+    mkdirSync(dirname(dir), { recursive: true })
+    await runGit(['clone', '--no-checkout', '--', config.autoFix.repoUrl, dir], dirname(dir))
+    return dir
+  }
+
+  /**
+   * 解析基线分支名：配置为空时读 origin/HEAD。
+   * @param {string} dir 缓存仓库目录。
+   * @returns {Promise<string>}
+   */
+  async function resolveBaseBranch(dir) {
+    if (config.autoFix.baseBranch.length > 0) return config.autoFix.baseBranch
+    try {
+      const name = (await runGit(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], dir)).trim()
+      return name.replace(/^origin\//, '') || 'main'
+    } catch {
+      return 'main'
+    }
+  }
+
+  /**
+   * 按配置解析「代码来源版本」。
+   *
+   * latest-tag / tag-pattern 只接受**已合并进基线分支**的 tag（`git tag --merged`），
+   * 这正是「已部署版本」应有的语义；latest-commit 取基线分支的最新提交。
+   * @param {string} dir 缓存仓库目录。
+   * @param {string} base 基线分支。
+   * @returns {Promise<{ kind: string, ref: string } | undefined>}
+   */
+  async function resolveDeployVersion(dir, base) {
+    if (config.autoFix.deployRef === 'latest-commit') {
+      const sha = (await runGit(['rev-parse', `origin/${base}`], dir)).trim()
+      return sha.length > 0 ? { kind: 'commit', ref: sha } : undefined
+    }
+    const names = (await runGit(['tag', '--merged', `origin/${base}`, '--list'], dir))
+      .split('\n')
+      .map((name) => name.trim())
+      .filter(Boolean)
+    let candidates = names
+    if (config.autoFix.deployRef === 'tag-pattern') {
+      let matcher
+      try {
+        matcher = new RegExp(config.autoFix.tagPattern)
+      } catch {
+        throw new Error(`tag 正则无法编译：${config.autoFix.tagPattern}`)
+      }
+      candidates = names.filter((name) => matcher.test(name))
+    }
+    if (candidates.length === 0) return undefined
+    candidates.sort(compareTags)
+    return { kind: 'tag', ref: candidates[candidates.length - 1] }
+  }
+
+  /**
+   * 为一条问题准备（或复用）只读工作区。
+   * @param {string} dir 缓存仓库目录。
+   * @param {number} issueId 问题编号。
+   * @param {string} ref 版本（tag 或提交）。
+   * @returns {Promise<string>} 工作区路径。
+   */
+  async function prepareWorktree(dir, issueId, ref) {
+    const root = join(autofixRoot(), 'worktrees', repoSlug(config.autoFix.repoUrl))
+    const path = join(root, `issue-${issueId}`)
+    if (existsSync(join(path, '.git'))) return path
+    mkdirSync(root, { recursive: true })
+    await runGit(['worktree', 'add', '--detach', path, ref], dir)
+    return path
+  }
+
+  /**
+   * 拼出分析会话的任务说明。
+   * @param {object} issue 问题记录。
+   * @param {string} ref 版本。
+   * @param {string} worktree 工作区路径。
+   * @returns {string}
+   */
+  function analysisBrief(issue, ref, worktree) {
+    const label = KIND_LABELS[issue.kind] ?? issue.kind
+    const severity = issue.severity ? `（优先级 ${SEVERITY_LABELS[issue.severity] ?? issue.severity}）` : ''
+    return [
+      '你是「问题分析会话」：分析一条已登记的问题，**只读，不改代码**。',
+      '',
+      `## 问题 #${issue.id}`,
+      `- 类型：${label}${severity}`,
+      `- 标题：${issue.title}`,
+      issue.summary ? `- 摘要：${issue.summary}` : '',
+      issue.reporter ? `- 报告人：${issue.reporter}` : '',
+      issue.sourceText ? `- 原始消息：${String(issue.sourceText).slice(0, 1500)}` : '',
+      issue.quote?.text ? `- 引用消息：${String(issue.quote.text).slice(0, 600)}` : '',
+      issue.media?.length ? `- 截图：${issue.media.length} 张（可在问题面板查看）` : '',
+      '',
+      '## 代码',
+      `- 仓库：${config.autoFix.repoUrl}`,
+      `- 版本：${ref}（策略 ${config.autoFix.deployRef}）`,
+      `- 工作区：${worktree}（该版本的干净检出，你的工作目录就是它）`,
+      config.autoFix.testCommand ? `- 测试命令：${config.autoFix.testCommand}` : '',
+      '',
+      '## 要求',
+      '1. 严格只读：不要修改、新建、删除任何文件，不要执行 git commit / push / checkout。',
+      '2. 定位可疑代码：给出文件路径与行号，说明它为什么会引发这个问题。',
+      '3. 给出根因假设并标注置信度（高/中/低），以及你排除掉的可能。',
+      '4. 给出复现步骤（能跑测试的话说明怎么验证）。',
+      '5. 给出修复方向与风险：改哪里、可能影响什么。',
+      '',
+      `完成后必须调用工具 qq_issue_pipeline（action=report，id=${issue.id}）把结论写回问题面板；`,
+      '若无法分析（例如代码里找不到相关实现），改用 action=fail 并写明原因。',
+    ].join('\n')
+  }
+
+  /**
+   * 取会话里最后一条助手文本（兜底用：模型没调工具时至少把结论捞出来）。
+   * @param {object | undefined} session 会话对象。
+   * @returns {string}
+   */
+  function lastAssistantText(session) {
+    if (!session || typeof session.deriveMessages !== 'function') return ''
+    try {
+      const messages = session.deriveMessages()
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index]
+        if (message?.role !== 'assistant') continue
+        const text = (message.content ?? [])
+          .filter((block) => block?.type === 'text')
+          .map((block) => block.text)
+          .join('\n')
+          .trim()
+        if (text.length > 0) return text
+      }
+    } catch (error) {
+      log(ctx, 'warn', `读取会话结论失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    return ''
+  }
+
+  /**
+   * 会话结束时兜底回写：如果 agent 没有调用 qq_issue_pipeline，就把它最后一段回复当作结论。
+   * @param {number} issueId 问题编号。
+   * @param {object | undefined} agent 会话 agent。
+   */
+  function watchAnalysisSession(issueId, agent) {
+    if (!agent || typeof agent.whenIdle !== 'function') return
+    const finish = () => {
+      const current = loadBoard().issues.find((entry) => entry.id === issueId)
+      // 工具已经回写过就不覆盖。
+      if (!current || current.pipeline?.status !== 'analyzing') return
+      const text = lastAssistantText(agent.session)
+      patchIssue(issueId, {
+        pipeline: {
+          ...(current.pipeline ?? {}),
+          status: text.length > 0 ? 'analyzed' : 'failed',
+          summary: text.slice(0, 6000),
+          ...(text.length > 0 ? {} : { error: '分析会话结束但没有产出文本' }),
+          finishedAt: Date.now(),
+        },
+      })
+      log(ctx, 'info', `问题 #${issueId} 分析会话结束，已从会话记录回写结论`)
+    }
+    agent.whenIdle().then(finish, (error) => {
+      log(ctx, 'warn', `等待分析会话结束失败：${error instanceof Error ? error.message : String(error)}`)
+      finish()
+    })
+  }
+
+  /**
+   * 创建分析会话并把任务投递给它。
+   * @param {object} issue 问题记录。
+   * @param {string} worktree 工作区路径。
+   * @param {string} ref 版本。
+   * @returns {Promise<string>} 会话 id。
+   */
+  async function spawnAnalysisSession(issue, worktree, ref) {
+    const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+    if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
+      throw new Error('当前环境没有 sessionController，无法创建分析会话')
+    }
+    const created = await controller.create({ cwd: worktree })
+    const sessionId = created?.sessionId
+    if (!sessionId) throw new Error('创建分析会话失败：没有返回 sessionId')
+    // 让会话出现在左侧工作区列表里；失败不影响分析本身。
+    try {
+      const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+      let workspace = await registry?.resolveByPath?.(worktree)
+      if (!workspace && typeof registry?.create === 'function') {
+        workspace = await registry.create(worktree, `问题 #${issue.id} 分析`)
+      }
+      await workspace?.attachSession?.(sessionId)
+    } catch (error) {
+      log(ctx, 'warn', `分析会话未挂到工作区：${error instanceof Error ? error.message : String(error)}`)
+    }
+    // 解析 agent：命名 + 结束时兜底回写。
+    let agent
+    try {
+      const resolved = await controller.resolveAgent(sessionId)
+      agent = resolved?.agent
+      const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+      if (agent?.session && typeof titles?.rename === 'function') {
+        titles.rename(agent.session, `[#${issue.id}] ${issue.title}`.slice(0, 80))
+      }
+    } catch (error) {
+      log(ctx, 'warn', `分析会话初始化失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    // prompt 是 Remote 方法，签名要求一个 AbortSignal（内部会 throwIfAborted）。
+    // 投递本身是瞬时的，用不中止的信号即可。
+    await controller.prompt({
+      requestId: randomUUID(),
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: analysisBrief(issue, ref, worktree) }],
+    }, new AbortController().signal)
+    watchAnalysisSession(issue.id, agent)
+    return sessionId
+  }
+
+  /**
+   * 为一条问题启动只读分析：同步仓库 → 解析版本 → 切工作区 → 建会话 → 投递任务。
+   * @param {number} id 问题编号。
+   * @returns {Promise<object>} 结果。
+   */
+  async function startAnalysis(id) {
+    if (!config.autoFix.enabled) return { ok: false, message: '自动修复流水线未启用：请先在设置里打开 autoFix.enabled' }
+    if (config.autoFix.repoUrl.length === 0) return { ok: false, message: '未配置仓库地址（autoFix.repoUrl）' }
+    const issue = loadBoard().issues.find((entry) => entry.id === id)
+    if (!issue) return { ok: false, message: `没有问题 #${id}` }
+    if (issue.pipeline?.status === 'analyzing' || issue.pipeline?.status === 'preparing') {
+      return { ok: false, message: `问题 #${id} 正在处理中（${issue.pipeline.status}）` }
+    }
+    patchIssue(id, { pipeline: { status: 'preparing', startedAt: Date.now() } })
+    try {
+      const dir = await syncRepoCache()
+      const base = await resolveBaseBranch(dir)
+      const version = await resolveDeployVersion(dir, base)
+      if (!version) {
+        throw new Error(`无法解析版本（deployRef=${config.autoFix.deployRef}）：仓库在该分支上没有可用 tag，或正则不匹配`)
+      }
+      const worktree = await prepareWorktree(dir, id, version.ref)
+      const sessionId = await spawnAnalysisSession(issue, worktree, version.ref)
+      const shortRef = version.kind === 'commit' ? version.ref.slice(0, 8) : version.ref
+      patchIssue(id, {
+        pipeline: {
+          status: 'analyzing',
+          baseBranch: base,
+          refKind: version.kind,
+          ref: shortRef,
+          worktree,
+          sessionId,
+          startedAt: Date.now(),
+        },
+      })
+      log(ctx, 'info', `问题 #${id} 已开始分析：版本 ${shortRef}，会话 ${sessionId}`)
+      return { ok: true, sessionId, ref: shortRef, worktree, baseBranch: base }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      patchIssue(id, { pipeline: { status: 'failed', error: message, finishedAt: Date.now() } })
+      log(ctx, 'error', `问题 #${id} 分析启动失败：${message}`)
+      return { ok: false, message }
+    }
+  }
+
   // 面板数据接口：客户端面板直接读这个只读 JSON。
   const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
   if (webServer && typeof webServer.register === 'function') {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: config.issueRoute,
-      resource: async () => new Response(JSON.stringify({ ...loadBoard(), storePath: issueStorePath() }), {
+      resource: async () => new Response(JSON.stringify({
+        ...loadBoard(),
+        storePath: issueStorePath(),
+        // 面板据此决定是否显示「分析」按钮。
+        autofix: {
+          enabled: config.autoFix.enabled,
+          ready: config.autoFix.enabled && config.autoFix.repoUrl.length > 0,
+        },
+      }), {
         headers: {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
@@ -1768,6 +2093,43 @@ export function apply(ctx, rawConfig) {
               tagPattern: body?.tagPattern ?? config.autoFix.tagPattern,
             },
           ))
+        } catch (error) {
+          send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    }))
+    // M1：为一条问题启动只读分析（同步仓库 → 解析版本 → 切工作区 → 建会话）。
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/qq-bot/analyze',
+      handler: async (req, res) => {
+        const send = (status, payload) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        }
+        if (req.method !== 'POST') {
+          send(405, { ok: false, message: '只接受 POST' })
+          return
+        }
+        let body = {}
+        try {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          body = {}
+        }
+        const id = Number(body?.id)
+        if (!Number.isInteger(id) || id <= 0) {
+          send(400, { ok: false, message: '缺少有效的问题编号 id' })
+          return
+        }
+        try {
+          const result = await startAnalysis(id)
+          send(result.ok ? 200 : 400, result)
         } catch (error) {
           send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
         }
@@ -1890,6 +2252,67 @@ export function apply(ctx, rawConfig) {
           return `#${issue.id} [${issue.status}] ${label} · ${issue.title}`
         })
         return { ok: true, count: issues.length, summary: lines.join('\n') }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'qq_issue_pipeline',
+      description: '把自动修复流水线的分析结果写回问题面板。问题分析会话结束前必须调用一次。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer', description: '问题编号。' },
+          action: {
+            type: 'string',
+            enum: ['report', 'fail'],
+            description: 'report=分析完成并提交结论；fail=无法分析。',
+          },
+          summary: { type: 'string', description: '结论摘要：根因假设、置信度、修复方向。' },
+          files: { type: 'array', items: { type: 'string' }, description: '相关文件，可带行号。' },
+          steps: { type: 'array', items: { type: 'string' }, description: '复现或验证步骤。' },
+          note: { type: 'string', description: 'action=fail 时的失败原因。' },
+        },
+        required: ['id', 'action'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean' },
+            summary: { type: 'string' },
+          },
+          required: ['ok'],
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: value.summary ?? '' }]
+        },
+      },
+      async execute(args) {
+        const id = Number(args?.id)
+        if (!Number.isFinite(id) || id <= 0) return { ok: false, summary: 'id 必须是正整数' }
+        const action = str(args?.action)
+        if (action !== 'report' && action !== 'fail') return { ok: false, summary: 'action 只能是 report / fail' }
+        const issue = loadBoard().issues.find((entry) => entry.id === id)
+        if (!issue) return { ok: false, summary: `没有编号为 ${id} 的问题` }
+        const files = Array.isArray(args?.files) ? args.files.map(str).filter(Boolean).slice(0, 50) : []
+        const steps = Array.isArray(args?.steps) ? args.steps.map(str).filter(Boolean).slice(0, 30) : []
+        const pipeline = {
+          ...(issue.pipeline ?? {}),
+          status: action === 'report' ? 'analyzed' : 'failed',
+          summary: str(args?.summary),
+          files,
+          steps,
+          ...(action === 'fail' ? { error: str(args?.note) || '分析会话报告失败' } : {}),
+          finishedAt: Date.now(),
+        }
+        patchIssue(id, { pipeline })
+        return {
+          ok: true,
+          summary: action === 'report'
+            ? `已把分析结论写回问题 #${id}（${files.length} 个相关文件）`
+            : `已把问题 #${id} 标记为分析失败`,
+        }
       },
     })
 

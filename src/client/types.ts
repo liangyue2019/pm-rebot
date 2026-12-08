@@ -93,10 +93,37 @@ export interface Issue {
   createdAt: number
   quote?: IssueQuote | null
   media?: IssueMedia[]
+  /** 自动修复流水线的状态（M1 只有只读分析）。 */
+  pipeline?: IssuePipeline
+}
+
+/** 流水线阶段。 */
+export type PipelineStatus = 'preparing' | 'analyzing' | 'analyzed' | 'failed'
+
+/** 一条问题的流水线状态。 */
+export interface IssuePipeline {
+  status: PipelineStatus
+  /** 解析出的版本：tag 名或短提交。 */
+  ref?: string
+  refKind?: 'tag' | 'commit'
+  baseBranch?: string
+  /** 只读工作区路径。 */
+  worktree?: string
+  /** 分析会话 id。 */
+  sessionId?: string
+  /** 分析结论摘要（由 qq_issue_pipeline 写回）。 */
+  summary?: string
+  files?: string[]
+  steps?: string[]
+  error?: string
+  startedAt?: number
+  finishedAt?: number
 }
 
 export interface Board {
   nextId: number
   issues: Issue[]
   storePath?: string
+  /** Host 报告的流水线可用性，面板据此决定是否显示「分析」按钮。 */
+  autofix?: { enabled: boolean; ready: boolean }
 }

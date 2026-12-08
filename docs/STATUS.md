@@ -132,6 +132,32 @@ export function volatileForm(schema) {
 `runTimeoutSeconds`/`sessionIdleMinutes`/`maxSessions`/`enableTools` 全部空转；
 `provider`/`model`/`maxReplyChars` 虽仍有效，但按「不可在线改」处理，改为只在 YAML 里配。
 
+## M1：只读分析流水线（已跑通）
+
+触发：面板卡片上的「分析」按钮 → `POST /qq-bot/analyze {"id":N}`。
+
+链路（`startAnalysis`）：
+
+1. `syncRepoCache()`：`~/.dsh/qq-bot/autofix/repos/<slug>` 缓存克隆；已存在则 `fetch --tags --force`。
+2. `resolveBaseBranch()` / `resolveDeployVersion()`：基线分支上 `git tag --merged` 取最新 tag
+   （或 `latest-commit` / `tag-pattern`），排序用 `compareTags`（语义化，正式版 > 预发布）。
+3. `prepareWorktree()`：`git worktree add --detach <root>/issue-<id> <ref>`，已存在则复用。
+4. `spawnAnalysisSession()`：`sessionController.create({cwd})` → `resolveAgent` → `prompt(...)`。
+   **注意 `prompt` 是 Remote 方法，必须传第二个参数 `AbortSignal`**，否则报
+   `Cannot read properties of undefined (reading 'throwIfAborted')`。
+5. 结论回写有两条路：agent 调 `qq_issue_pipeline`（首选）；或者会话空闲时由
+   `watchAnalysisSession` 从 `agent.session.deriveMessages()` 捞最后一段文本兜底。
+
+实测（问题 #3「图片上传失败」，仓库 agent-usage-statistics@v0.1.0）：117 秒完成，
+工作区全程 `clean`、`HEAD == v0.1.0`；模型正确判定「仓库不匹配」，并指出上传逻辑其实在
+本插件里，建议改 `autoFix.repoUrl` 而不是改代码——说明分析是**基于真实代码**的。
+
+已知限制：
+- `qq_issue_pipeline` 是全局注册的工具，任何会话都能调用（M1 可接受，后续可收窄到分析会话）。
+- 版本解析仍用 `git tag --merged`（需要本地缓存仓库）；探测接口是近似版。
+- 分析会话跑在默认 preset 下，工具集未收窄；M2 应换成专用 preset（只读 + 禁 git 写操作）。
+
+
 ## 入口
 
 - **问题面板右上角「设置」图标按钮 → 右侧抽屉**（推荐入口）：抽屉里就是同一份配置表单，

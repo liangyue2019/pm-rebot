@@ -36,17 +36,35 @@ const STATUS_META: Record<IssueStatus, { label: string; color: string }> = {
 const FILTERS = ['all', 'open', 'doing', 'done'] as const
 type Filter = (typeof FILTERS)[number]
 
+/** 流水线阶段的中文名与颜色。 */
+const PIPELINE_META: Record<string, { label: string; color: string }> = {
+  preparing: { label: '准备中', color: 'blue' },
+  analyzing: { label: '分析中', color: 'processing' },
+  analyzed: { label: '已分析', color: 'green' },
+  failed: { label: '分析失败', color: 'red' },
+}
+
 /** 次要文字。 */
 function Muted({ children, size = 12 }: { children: React.ReactNode; size?: number }) {
   return <span style={{ color: INK_SECONDARY, fontSize: size }}>{children}</span>
 }
 
 /** 一条问题：手写卡片，替代 antd Card。 */
-function IssueCard({ issue }: { issue: Issue }) {
+function IssueCard({ issue, autofixReady, busy, onAnalyze }: {
+  issue: Issue
+  autofixReady: boolean
+  busy: boolean
+  onAnalyze: (id: number) => void
+}) {
   const kind = KIND_META[issue.kind] ?? KIND_META.other
   const status = STATUS_META[issue.status] ?? STATUS_META.open
   const severity = issue.severity ? SEVERITY_META[issue.severity] : undefined
+  const pipeline = issue.pipeline
+  const pipelineMeta = pipeline ? PIPELINE_META[pipeline.status] : undefined
   const media = Array.isArray(issue.media) ? issue.media : []
+  const canAnalyze = autofixReady
+    && pipeline?.status !== 'analyzing'
+    && pipeline?.status !== 'preparing'
 
   return (
     <div
@@ -101,9 +119,46 @@ function IssueCard({ issue }: { issue: Issue }) {
         </Image.PreviewGroup>
       ) : null}
 
-      <div style={{ display: 'flex', gap: 12, fontSize: 11, color: INK_TERTIARY }}>
+      {pipeline && pipelineMeta ? (
+        <div
+          style={{
+            border: `1px solid ${BORDER}`,
+            borderRadius: 6,
+            padding: '6px 8px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            background: '#fafbfc',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <Tag color={pipelineMeta.color} style={{ marginInlineEnd: 0 }}>{pipelineMeta.label}</Tag>
+            {pipeline.ref ? <Muted size={11}>版本 {pipeline.ref}</Muted> : null}
+            {pipeline.sessionId ? <Muted size={11}>会话 {pipeline.sessionId.slice(0, 14)}…</Muted> : null}
+          </div>
+          {pipeline.summary ? (
+            <div style={{ fontSize: 12, color: INK, lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
+              {pipeline.summary.slice(0, 800)}
+            </div>
+          ) : null}
+          {pipeline.error ? (
+            <div style={{ fontSize: 12, color: '#c53030', lineHeight: 1.5 }}>{pipeline.error}</div>
+          ) : null}
+          {Array.isArray(pipeline.files) && pipeline.files.length > 0 ? (
+            <div style={{ fontSize: 11, color: INK_TERTIARY }}>
+              相关文件：{pipeline.files.slice(0, 6).join('、')}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 11, color: INK_TERTIARY }}>
         {issue.reporter ? <span>提交者 {issue.reporter}</span> : null}
         {issue.conversation ? <span>{issue.conversation}</span> : null}
+        <span style={{ flex: 1 }} />
+        {canAnalyze ? (
+          <Button size="small" loading={busy} onClick={() => onAnalyze(issue.id)}>分析</Button>
+        ) : null}
       </div>
     </div>
   )
@@ -116,6 +171,7 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [analyzing, setAnalyzing] = useState<number | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -158,6 +214,28 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
     value,
     label: `${value === 'all' ? '全部' : STATUS_META[value].label} ${counts[value]}`,
   }))
+
+  /** 启动一条问题的只读分析；结束后立即刷新面板。 */
+  const analyze = useCallback(async (id: number) => {
+    setAnalyzing(id)
+    try {
+      const response = await fetch('/qq-bot/analyze', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id }),
+      })
+      const result = await response.json() as { ok?: boolean; message?: string }
+      if (result.ok !== true) setError(result.message ?? `分析启动失败（HTTP ${response.status}）`)
+      else setError('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setAnalyzing(null)
+      void load()
+    }
+  }, [load])
+
+  const autofixReady = board?.autofix?.ready === true
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '14px 20px 0' }}>
@@ -204,7 +282,15 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
           <Empty description={`没有「${filter === 'all' ? '全部' : STATUS_META[filter].label}」状态的问题`} />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {issues.map((issue) => <IssueCard key={issue.id} issue={issue} />)}
+            {issues.map((issue) => (
+              <IssueCard
+                key={issue.id}
+                issue={issue}
+                autofixReady={autofixReady}
+                busy={analyzing === issue.id}
+                onAnalyze={(id) => { void analyze(id) }}
+              />
+            ))}
           </div>
         )}
       </div>
