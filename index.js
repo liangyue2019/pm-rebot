@@ -332,25 +332,75 @@ function readGitConfig(key) {
 }
 
 /**
- * SSH 地址探测时该用的 ssh 程序：Windows 上 Git 自带的 ssh 常常读不到
- * OpenSSH 的密钥（`Permission denied (publickey)`），而系统 OpenSSH 可以。
+ * 把子进程输出解码成可读字符串。
  *
- * 只有这些都成立时才覆盖：地址是 SSH 形式、平台是 Windows、系统 OpenSSH 存在、
- * 用户既没设 `GIT_SSH_COMMAND` / `GIT_SSH`，也没有配置 `core.sshCommand`。
- * 最后一条很重要：`GIT_SSH_COMMAND` 的优先级高于 `core.sshCommand`，
- * 盲目覆盖会丢掉用户自己写在 core.sshCommand 里的参数（比如 `-i 指定密钥`）。
- * @param {string} url 仓库地址。
- * @returns {Promise<Record<string, string> | undefined>} 传给 execFile 的 env。
+ * Windows 上会碰到两种「乱码」，都要处理：
+ * 1. 系统错误按 GBK 输出（例如「不知道这样的主机。」）→ UTF-8 解出来是替换字符；
+ * 2. Win32-OpenSSH 在管道里把非 ASCII 字节转成八进制转义（`\262\273…`）→
+ *    必须先把转义还原成字节，再按 GBK 解。
+ * @param {Buffer} buffer 子进程的原始字节。
+ * @returns {string}
  */
-async function gitEnvFor(url) {
-  if (!/^(ssh:\/\/|git@)/i.test(url)) return undefined
-  const env = globalThis.process?.env ?? {}
-  if (str(env.GIT_SSH_COMMAND) || str(env.GIT_SSH)) return undefined
-  if (globalThis.process?.platform !== 'win32') return undefined
+function decodeOutput(buffer) {
+  let text = buffer.toString('utf8')
+  if (text.includes('\uFFFD')) {
+    try {
+      text = new TextDecoder('gbk').decode(buffer)
+    } catch {
+      // 没有 GBK 解码器时保留 UTF-8 结果。
+    }
+  }
+  // 至少连续三个八进制转义才还原，避免误伤普通的 `\123` 文本。
+  if (/(?:\\[0-7]{3}){3,}/.test(text)) {
+    text = text.replace(/(?:\\[0-7]{3}){3,}/g, (run) => {
+      const bytes = Buffer.from((run.match(/[0-7]{3}/g) ?? []).map((oct) => parseInt(oct, 8)))
+      try {
+        return new TextDecoder('gbk').decode(bytes)
+      } catch {
+        return bytes.toString('utf8')
+      }
+    })
+  }
+  return text
+}
+
+/**
+ * 探测用的子进程环境。
+ *
+ * 除了原样继承进程环境外，只做两件事：
+ * 1. `GIT_TERMINAL_PROMPT=0`：绝不因为等待账号密码输入而挂到超时。
+ * 2. SSH 地址在满足全部条件时改用系统 OpenSSH —— Windows 上 Git 自带的 ssh
+ *    常常读不到 OpenSSH 的密钥（`Permission denied (publickey)`）。
+ *    条件是：平台是 Windows、系统 ssh 存在、用户没设 `GIT_SSH_COMMAND` / `GIT_SSH`、
+ *    也没配置 `core.sshCommand`。最后一条很重要：`GIT_SSH_COMMAND` 的优先级高于
+ *    `core.sshCommand`，覆盖会丢掉用户自己写的参数（比如 `-i 指定密钥`）。
+ * @param {string} url 仓库地址。
+ * @returns {Promise<Record<string, string>>} 传给 execFile 的 env。
+ */
+async function probeEnv(url) {
+  const env = { ...(globalThis.process?.env ?? {}), GIT_TERMINAL_PROMPT: '0' }
+  if (!/^(ssh:\/\/|git@)/i.test(url)) return env
+  if (str(env.GIT_SSH_COMMAND) || str(env.GIT_SSH)) return env
+  if (globalThis.process?.platform !== 'win32') return env
   const systemSsh = 'C:/Windows/System32/OpenSSH/ssh.exe'
-  if (!existsSync(systemSsh)) return undefined
-  if ((await readGitConfig('core.sshCommand')).length > 0) return undefined
-  return { ...env, GIT_SSH_COMMAND: systemSsh }
+  if (!existsSync(systemSsh)) return env
+  if ((await readGitConfig('core.sshCommand')).length > 0) return env
+  return { ...env, GIT_SSH_COMMAND: `${systemSsh} -o BatchMode=yes` }
+}
+
+/**
+ * 重试一次：DNS 与网络抖动是这道探测最常见的失败原因。
+ * @template T
+ * @param {() => Promise<T>} operation 待执行操作。
+ * @returns {Promise<T>}
+ */
+async function withOneRetry(operation) {
+  try {
+    return await operation()
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    return operation()
+  }
 }
 
 /**
@@ -374,13 +424,14 @@ function probeRemoteRepo(repoUrl, baseBranch) {
       timeout: 20_000,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
-      ...env ? { env } : {},
+      encoding: 'buffer',
+      env,
     }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(str(stderr).trim() || error.message))
+        reject(new Error(decodeOutput(stderr).trim() || error.message))
         return
       }
-      resolve(str(stdout))
+      resolve(decodeOutput(stdout))
     })
   })
   const refs = (output, prefix) => output
@@ -390,18 +441,21 @@ function probeRemoteRepo(repoUrl, baseBranch) {
     .map((ref) => ref.slice(prefix.length))
 
   return (async () => {
-    const env = await gitEnvFor(url)
+    const env = await probeEnv(url)
     let heads
     try {
-      heads = await git(['ls-remote', '--heads', '--', url], env)
+      heads = await withOneRetry(() => git(['ls-remote', '--heads', '--', url], env))
     } catch (error) {
       const raw = maskUrlSecrets(error.message)
+      const dnsFailure = /could not resolve hostname|name or service not known|temporary failure in name resolution|不知道这样的主机/i.test(raw)
       const authFailure = /publickey|permission denied|authentication failed|could not read username/i.test(raw)
-      const hint = authFailure
-        ? (/^(ssh:\/\/|git@)/i.test(url)
-          ? '（SSH 认证失败：确认这台机器的密钥已加到该仓库；也可以改用 https 地址）'
-          : '（认证失败：私有仓库需要 token，或改用 SSH 地址）')
-        : ''
+      const hint = dnsFailure
+        ? '（DNS 解析失败：网络或 DNS 暂时不可用，已自动重试一次；请稍后再试或用 https 地址）'
+        : authFailure
+          ? (/^(ssh:\/\/|git@)/i.test(url)
+            ? '（SSH 认证失败：确认这台机器的密钥已加到该仓库；也可以改用 https 地址）'
+            : '（认证失败：私有仓库需要 token，或改用 SSH 地址）')
+          : ''
       return { ok: false, message: `无法访问仓库：${raw}${hint}` }
     }
     const branches = refs(heads, 'refs/heads/')
