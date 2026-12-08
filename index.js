@@ -99,7 +99,7 @@ export const Config = Schema.object({
 
   autoFix: Schema.object({
     enabled: Schema.boolean().default(false)
-      .description('是否允许把问题派给自动修复流水线（尚未接入，先占位）。'),
+      .description('是否允许把问题派给自动修复流水线（尚未接入，先占位）。启用时 repoUrl 必填。'),
     autoDispatch: Schema.union([
       Schema.const('off'),
       Schema.const('high-bug'),
@@ -107,7 +107,7 @@ export const Config = Schema.object({
     ]).default('off')
       .description('自动派单闸门：off 只允许手动，high-bug 只派高优先级 BUG，all 全部。'),
     repoUrl: Schema.string().default('')
-      .description('要修复的仓库地址（SSH 或 HTTPS）。留空则在运行时从工作目录推导。'),
+      .description('要修复的仓库地址（SSH 或 HTTPS）。启用流水线（enabled）时必填。'),
     baseBranch: Schema.string().default('')
       .description('基线分支，默认是 main。留空则读 origin/HEAD。'),
     tagPattern: Schema.string().default('')
@@ -914,11 +914,19 @@ export function apply(ctx, rawConfig) {
   // 例外：appId / clientSecret（QqApi 在激活时已持有旧的配置对象）与 issueRoute（路由只注册一次）
   // 需要重载插件，改动后会在日志里提示。
   const settingsNs = str(ctx.fiber?.entry?.options?.id) || 'qq-bot'
+  /** 条件必填的自检：启用流水线却没有仓库地址时告警（表单也会拦，这里是运行时兜底）。 */
+  function warnAutoFix() {
+    if (config.autoFix.enabled && config.autoFix.repoUrl.length === 0) {
+      log(ctx, 'warn', 'autoFix.enabled 已开启但 autoFix.repoUrl 为空：流水线不会派单')
+    }
+  }
   ctx.on?.('settings/document-updated', (ns) => {
     if (str(ns) !== settingsNs) return
     config = resolveConfig(rawConfig)
     log(ctx, 'info', '配置已热更新；appId / clientSecret / issueRoute 的改动需要重载插件')
+    warnAutoFix()
   })
+  warnAutoFix()
   if (config.appId.length === 0 || config.clientSecret.length === 0) {
     log(ctx, 'warn', '未配置 appId / clientSecret，插件保持待配置状态（不会连接 QQ）')
     return

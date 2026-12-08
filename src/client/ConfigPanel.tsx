@@ -151,9 +151,10 @@ function Field(props: {
   field: FieldSpec
   value: unknown
   disabled: boolean
+  error?: string
   onChange: (value: unknown) => void
 }) {
-  const { field, value, disabled, onChange } = props
+  const { field, value, disabled, error, onChange } = props
   const id = `qq-bot-config-${field.path.replace(/\./g, '-')}`
 
   let control: ReactNode
@@ -253,6 +254,7 @@ function Field(props: {
     <div style={{ marginBottom: 12 }}>
       <label htmlFor={id} style={labelStyle}>{field.label}</label>
       {control}
+      {error ? <span style={{ ...hintStyle, color: '#c53030' }}>{error}</span> : null}
       {field.hint ? <span style={hintStyle}>{field.hint}</span> : null}
     </div>
   )
@@ -337,6 +339,16 @@ export default function ConfigPanel(props: RowConfigProps) {
     setDetail('')
   }
 
+  // 条件必填：启用自动修复流水线时，仓库地址不能为空。
+  const repoUrl = valueOf('autoFix.repoUrl')
+  const autoFixEnabled = valueOf('autoFix.enabled') === true
+  const repoUrlMissing = autoFixEnabled
+    && (typeof repoUrl !== 'string' || repoUrl.trim().length === 0)
+  const fieldErrors: Record<string, string> = repoUrlMissing
+    ? { 'autoFix.repoUrl': '启用流水线时必须填写仓库地址' }
+    : {}
+  const invalid = Object.keys(fieldErrors).length > 0
+
   return (
     <ConfigProvider {...CONFIG_PROVIDER_PROPS}>
       <div style={{ fontSize: 13, lineHeight: 1.5 }}>
@@ -354,6 +366,7 @@ export default function ConfigPanel(props: RowConfigProps) {
                 field={field}
                 value={valueOf(field.path)}
                 disabled={disabled || status === 'saving'}
+                error={fieldErrors[field.path]}
                 onChange={(value) => edit(field.path, value)}
               />
             ))}
@@ -364,7 +377,7 @@ export default function ConfigPanel(props: RowConfigProps) {
           <Button
             type="primary"
             size="small"
-            disabled={disabled || status === 'saving' || dirtyPaths.length === 0}
+            disabled={disabled || status === 'saving' || dirtyPaths.length === 0 || invalid}
             onClick={() => { void save() }}
           >
             {status === 'saving' ? '保存中…' : `保存${dirtyPaths.length > 0 ? `（${dirtyPaths.length}）` : ''}`}
@@ -372,7 +385,9 @@ export default function ConfigPanel(props: RowConfigProps) {
           <Button size="small" disabled={status === 'saving' || dirtyPaths.length === 0} onClick={discard}>
             撤销
           </Button>
-          {detail ? (
+          {invalid ? (
+            <span style={{ fontSize: 12, color: '#c53030' }}>请先补齐必填项</span>
+          ) : detail ? (
             <span style={{ fontSize: 12, color: status === 'error' ? '#c53030' : '#2f855a' }}>{detail}</span>
           ) : (
             <span style={hintStyle}>改动会在保存后生效；非 volatile 字段会让插件重启一次。</span>
