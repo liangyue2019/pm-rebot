@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Empty, Image, Segmented, Space, Spin, Tag } from 'antd'
+import { Alert, Button, Card, Empty, Image, Segmented, Space, Spin, Tag } from 'antd'
 import { SettingOutlined } from '@ant-design/icons'
 import SettingsDrawer from './SettingsDrawer'
-import type { Board, ClientContext, Issue, IssueKind, IssueSeverity, IssueStatus } from './types'
+import type { Board, ClientContext, Issue, IssueKind, IssuePipeline, IssueSeverity, IssueStatus } from './types'
 
 const ISSUE_ROUTE = '/qq-bot/issues'
 const REFRESH_MS = 15_000
@@ -49,7 +49,51 @@ function Muted({ children, size = 12 }: { children: React.ReactNode; size?: numb
   return <span style={{ color: INK_SECONDARY, fontSize: size }}>{children}</span>
 }
 
-/** 一条问题：手写卡片，替代 antd Card。 */
+/** 流水线结论：默认折叠成一段摘要，可展开看全文、相关文件与步骤。 */
+function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
+  const [open, setOpen] = useState(false)
+  const meta = PIPELINE_META[pipeline.status] ?? { label: pipeline.status, color: 'default' }
+  const text = (pipeline.summary ?? '').trim() || (pipeline.error ?? '').trim()
+  const limit = 140
+  const collapsible = text.length > limit
+  return (
+    <div style={{ border: `1px solid ${BORDER}`, borderRadius: 6, padding: '8px 10px', background: '#fafbfc' }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
+        {pipeline.ref ? <Muted size={11}>版本 {pipeline.ref}</Muted> : null}
+        {pipeline.sessionId ? <Muted size={11}>会话 {pipeline.sessionId.slice(0, 14)}…</Muted> : null}
+        <span style={{ flex: 1 }} />
+        {collapsible ? (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto', fontSize: 11 }}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? '收起' : '展开分析'}
+          </Button>
+        ) : null}
+      </div>
+      {text.length > 0 ? (
+        <div style={{ fontSize: 12, lineHeight: 1.6, marginTop: 6, whiteSpace: 'pre-wrap', color: INK }}>
+          {open || !collapsible ? text : `${text.slice(0, limit)}…`}
+        </div>
+      ) : null}
+      {open && Array.isArray(pipeline.files) && pipeline.files.length > 0 ? (
+        <div style={{ fontSize: 11, color: INK_TERTIARY, marginTop: 6 }}>
+          相关文件：{pipeline.files.join('、')}
+        </div>
+      ) : null}
+      {open && Array.isArray(pipeline.steps) && pipeline.steps.length > 0 ? (
+        <div style={{ fontSize: 11, color: INK_TERTIARY, marginTop: 4 }}>
+          步骤：{pipeline.steps.join('；')}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** 一条问题：antd Card。 */
 function IssueCard({ issue, autofixReady, busy, onAnalyze }: {
   issue: Issue
   autofixReady: boolean
@@ -60,107 +104,71 @@ function IssueCard({ issue, autofixReady, busy, onAnalyze }: {
   const status = STATUS_META[issue.status] ?? STATUS_META.open
   const severity = issue.severity ? SEVERITY_META[issue.severity] : undefined
   const pipeline = issue.pipeline
-  const pipelineMeta = pipeline ? PIPELINE_META[pipeline.status] : undefined
   const media = Array.isArray(issue.media) ? issue.media : []
   const canAnalyze = autofixReady
     && pipeline?.status !== 'analyzing'
     && pipeline?.status !== 'preparing'
 
   return (
-    <div
-      style={{
-        border: `1px solid ${BORDER}`,
-        borderRadius: 8,
-        background: CARD_BG,
-        padding: '10px 12px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-      }}
+    <Card
+      size="small"
+      hoverable
+      styles={{ body: { padding: '10px 12px' }, header: { padding: '8px 12px', minHeight: 0 } }}
+      title={(
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <Muted>#{issue.id}</Muted>
+          <Tag color={kind.color} style={{ marginInlineEnd: 0 }}>{kind.label}</Tag>
+          {issue.kind === 'bug' && severity ? (
+            <Tag color={severity.color} style={{ marginInlineEnd: 0 }}>{severity.label}</Tag>
+          ) : null}
+          <Tag color={status.color} style={{ marginInlineEnd: 0 }}>{status.label}</Tag>
+          <Muted size={11}>{new Date(issue.createdAt).toLocaleString()}</Muted>
+        </div>
+      )}
+      extra={canAnalyze
+        ? <Button size="small" loading={busy} onClick={() => onAnalyze(issue.id)}>分析</Button>
+        : null}
     >
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <Muted>#{issue.id}</Muted>
-        <Tag color={kind.color} style={{ marginInlineEnd: 0 }}>{kind.label}</Tag>
-        {issue.kind === 'bug' && severity ? (
-          <Tag color={severity.color} style={{ marginInlineEnd: 0 }}>{severity.label}</Tag>
-        ) : null}
-        <Tag color={status.color} style={{ marginInlineEnd: 0 }}>{status.label}</Tag>
-        <Muted>{new Date(issue.createdAt).toLocaleString()}</Muted>
-      </div>
-
-      <div style={{ fontSize: 13, fontWeight: 600, color: INK, lineHeight: 1.5 }}>
-        {issue.title}
-      </div>
-
-      {issue.summary ? (
-        <div style={{ fontSize: 12, color: INK_SECONDARY, lineHeight: 1.55 }}>{issue.summary}</div>
-      ) : null}
-
-      {issue.quote?.text ? (
-        <div style={{ borderLeft: `2px solid ${BORDER}`, paddingLeft: 8 }}>
-          <Muted>引用：{issue.quote.text.slice(0, 160)}</Muted>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ fontSize: 13, fontWeight: 600, color: INK, lineHeight: 1.5 }}>
+          {issue.title}
         </div>
-      ) : null}
 
-      {media.length > 0 ? (
-        <Image.PreviewGroup>
-          <Space wrap size={6}>
-            {media.map((item) => (
-              <Image
-                key={item.file}
-                src={item.url}
-                width={88}
-                height={88}
-                style={{ objectFit: 'cover', borderRadius: 6 }}
-                alt={item.file}
-              />
-            ))}
-          </Space>
-        </Image.PreviewGroup>
-      ) : null}
+        {issue.summary ? (
+          <div style={{ fontSize: 12, color: INK_SECONDARY, lineHeight: 1.55 }}>{issue.summary}</div>
+        ) : null}
 
-      {pipeline && pipelineMeta ? (
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 6,
-            padding: '6px 8px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 4,
-            background: '#fafbfc',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <Tag color={pipelineMeta.color} style={{ marginInlineEnd: 0 }}>{pipelineMeta.label}</Tag>
-            {pipeline.ref ? <Muted size={11}>版本 {pipeline.ref}</Muted> : null}
-            {pipeline.sessionId ? <Muted size={11}>会话 {pipeline.sessionId.slice(0, 14)}…</Muted> : null}
+        {issue.quote?.text ? (
+          <div style={{ borderLeft: `2px solid ${BORDER}`, paddingLeft: 8 }}>
+            <Muted>引用：{issue.quote.text.slice(0, 160)}</Muted>
           </div>
-          {pipeline.summary ? (
-            <div style={{ fontSize: 12, color: INK, lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
-              {pipeline.summary.slice(0, 800)}
-            </div>
-          ) : null}
-          {pipeline.error ? (
-            <div style={{ fontSize: 12, color: '#c53030', lineHeight: 1.5 }}>{pipeline.error}</div>
-          ) : null}
-          {Array.isArray(pipeline.files) && pipeline.files.length > 0 ? (
-            <div style={{ fontSize: 11, color: INK_TERTIARY }}>
-              相关文件：{pipeline.files.slice(0, 6).join('、')}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 11, color: INK_TERTIARY }}>
-        {issue.reporter ? <span>提交者 {issue.reporter}</span> : null}
-        {issue.conversation ? <span>{issue.conversation}</span> : null}
-        <span style={{ flex: 1 }} />
-        {canAnalyze ? (
-          <Button size="small" loading={busy} onClick={() => onAnalyze(issue.id)}>分析</Button>
         ) : null}
+
+        {media.length > 0 ? (
+          <Image.PreviewGroup>
+            <Space wrap size={6}>
+              {media.map((item) => (
+                <Image
+                  key={item.file}
+                  src={item.url}
+                  width={88}
+                  height={88}
+                  style={{ objectFit: 'cover', borderRadius: 6 }}
+                  alt={item.file}
+                />
+              ))}
+            </Space>
+          </Image.PreviewGroup>
+        ) : null}
+
+        {pipeline ? <PipelineBlock pipeline={pipeline} /> : null}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 11, color: INK_TERTIARY }}>
+          {issue.reporter ? <span>提交者 {issue.reporter}</span> : null}
+          {issue.conversation ? <span>{issue.conversation}</span> : null}
+        </div>
       </div>
-    </div>
+    </Card>
   )
 }
 
