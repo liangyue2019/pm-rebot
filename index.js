@@ -319,21 +319,37 @@ function maskUrlSecrets(text) {
 }
 
 /**
+ * 读取一条 git 配置项（不存在时返回空串，不抛错）。
+ * @param {string} key 配置键。
+ * @returns {Promise<string>}
+ */
+function readGitConfig(key) {
+  return new Promise((resolve) => {
+    execFile('git', ['config', '--get', key], { timeout: 5_000, windowsHide: true }, (error, stdout) => {
+      resolve(error ? '' : str(stdout).trim())
+    })
+  })
+}
+
+/**
  * SSH 地址探测时该用的 ssh 程序：Windows 上 Git 自带的 ssh 常常读不到
  * OpenSSH 的密钥（`Permission denied (publickey)`），而系统 OpenSSH 可以。
  *
- * 只有在这些条件下才覆盖：地址是 SSH 形式、平台是 Windows、系统 OpenSSH 存在、
- * 且用户没有自己指定 `GIT_SSH_COMMAND` / `GIT_SSH`。
+ * 只有这些都成立时才覆盖：地址是 SSH 形式、平台是 Windows、系统 OpenSSH 存在、
+ * 用户既没设 `GIT_SSH_COMMAND` / `GIT_SSH`，也没有配置 `core.sshCommand`。
+ * 最后一条很重要：`GIT_SSH_COMMAND` 的优先级高于 `core.sshCommand`，
+ * 盲目覆盖会丢掉用户自己写在 core.sshCommand 里的参数（比如 `-i 指定密钥`）。
  * @param {string} url 仓库地址。
- * @returns {Record<string, string> | undefined} 传给 execFile 的 env。
+ * @returns {Promise<Record<string, string> | undefined>} 传给 execFile 的 env。
  */
-function gitEnvFor(url) {
+async function gitEnvFor(url) {
   if (!/^(ssh:\/\/|git@)/i.test(url)) return undefined
   const env = globalThis.process?.env ?? {}
   if (str(env.GIT_SSH_COMMAND) || str(env.GIT_SSH)) return undefined
   if (globalThis.process?.platform !== 'win32') return undefined
   const systemSsh = 'C:/Windows/System32/OpenSSH/ssh.exe'
   if (!existsSync(systemSsh)) return undefined
+  if ((await readGitConfig('core.sshCommand')).length > 0) return undefined
   return { ...env, GIT_SSH_COMMAND: systemSsh }
 }
 
@@ -353,8 +369,7 @@ function probeRemoteRepo(repoUrl, baseBranch) {
   if (!/^(https?:\/\/|ssh:\/\/|git@)/i.test(url)) {
     return Promise.resolve({ ok: false, message: '仓库地址需要以 https://、ssh:// 或 git@ 开头' })
   }
-  const env = gitEnvFor(url)
-  const git = (args) => new Promise((resolve, reject) => {
+  const git = (args, env) => new Promise((resolve, reject) => {
     execFile('git', args, {
       timeout: 20_000,
       windowsHide: true,
@@ -375,9 +390,10 @@ function probeRemoteRepo(repoUrl, baseBranch) {
     .map((ref) => ref.slice(prefix.length))
 
   return (async () => {
+    const env = await gitEnvFor(url)
     let heads
     try {
-      heads = await git(['ls-remote', '--heads', '--', url])
+      heads = await git(['ls-remote', '--heads', '--', url], env)
     } catch (error) {
       const raw = maskUrlSecrets(error.message)
       const authFailure = /publickey|permission denied|authentication failed|could not read username/i.test(raw)
@@ -394,7 +410,7 @@ function probeRemoteRepo(repoUrl, baseBranch) {
     let tagCount = 0
     let latestTag = ''
     try {
-      const tags = await git(['ls-remote', '--tags', '--', url])
+      const tags = await git(['ls-remote', '--tags', '--', url], env)
       const names = refs(tags, 'refs/tags/')
       tagCount = names.length
       names.sort((left, right) => left.localeCompare(right, undefined, { numeric: true }))
