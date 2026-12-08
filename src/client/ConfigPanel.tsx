@@ -57,20 +57,6 @@ const GROUPS: GroupSpec[] = [
     ],
   },
   {
-    title: '会话',
-    fields: [
-      { path: 'agentPreset', label: 'Agent preset', type: 'text', hint: '留空用默认 preset。' },
-      { path: 'workspace', label: '工作目录', type: 'text', hint: '留空用 DSH 默认目录。' },
-      { path: 'provider', label: '模型 provider', type: 'text' },
-      { path: 'model', label: '模型 id', type: 'text' },
-      { path: 'maxReplyChars', label: '回复字数上限', type: 'number' },
-      { path: 'runTimeoutSeconds', label: '运行超时（秒）', type: 'number' },
-      { path: 'sessionIdleMinutes', label: '空闲释放（分钟）', type: 'number', hint: '0 表示不主动释放。' },
-      { path: 'maxSessions', label: '会话上限', type: 'number' },
-      { path: 'enableTools', label: '允许使用工具', type: 'switch' },
-    ],
-  },
-  {
     title: '问题面板',
     fields: [
       { path: 'issueMode', label: '记录问题', type: 'switch', hint: '关闭后只聊天，不判定问题。' },

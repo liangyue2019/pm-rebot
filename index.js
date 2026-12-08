@@ -53,14 +53,15 @@ export const Config = Schema.object({
   intents: Schema.natural().default(DEFAULT_INTENTS)
     .description('网关订阅的事件位图。默认 1<<25（群与单聊 @ 消息）。'),
 
-  agentPreset: Schema.string().default('').volatile()
-    .description('可选：群会话使用的 Agent preset id。留空则用默认 preset。'),
-  workspace: Schema.string().default('').volatile()
-    .description('可选：群会话的工作目录。留空则用 DSH 的默认目录。'),
-  provider: Schema.string().default('').volatile()
-    .description('可选：覆盖群会话的模型 provider。'),
-  model: Schema.string().default('').volatile()
-    .description('可选：覆盖群会话的模型 id。'),
+  // 以下四项只在「聊天模式」和新会话创建时有用，不进入设置表单（不能在线的字段不声明 volatile）。
+  agentPreset: Schema.string().default('')
+    .description('可选：群会话使用的 Agent preset id。留空则用默认 preset。改动需重载插件。'),
+  workspace: Schema.string().default('')
+    .description('可选：群会话的工作目录。留空则用 DSH 的默认目录。改动需重载插件。'),
+  provider: Schema.string().default('')
+    .description('可选：覆盖分类与聊天使用的模型 provider。改动需重载插件。'),
+  model: Schema.string().default('')
+    .description('可选：覆盖分类与聊天使用的模型 id。改动需重载插件。'),
 
   allowedGroups: Schema.array(Schema.string()).default([]).volatile()
     .description('群 openid 白名单；留空表示不限制。'),
@@ -68,16 +69,16 @@ export const Config = Schema.object({
   // 需要临时启用时，在 profile 的 cordis.patch.yml 里写 respondToC2C: true 并重载插件。
   respondToC2C: Schema.boolean().default(false)
     .description('是否响应单聊（C2C）消息。当前默认关闭，暂未在设置页开放。'),
-  maxReplyChars: Schema.natural().min(50).default(1500).volatile()
-    .description('单条回复的最大字符数，超出会被截断。'),
-  runTimeoutSeconds: Schema.natural().min(30).default(600).volatile()
-    .description('一轮 agent 运行的超时秒数。'),
-  sessionIdleMinutes: Schema.natural().default(120).volatile()
-    .description('会话空闲多少分钟后释放；0 表示不主动释放。'),
-  maxSessions: Schema.natural().min(1).default(20).volatile()
-    .description('同时保留的 Agent 会话上限。'),
-  enableTools: Schema.boolean().default(true).volatile()
-    .description('群会话是否可以使用工具（关掉则纯聊天）。'),
+  maxReplyChars: Schema.natural().min(50).default(1500)
+    .description('单条回复的最大字符数，超出会被截断。改动需重载插件。'),
+  runTimeoutSeconds: Schema.natural().min(30).default(600)
+    .description('聊天模式下等待 agent 一轮的超时秒数。改动需重载插件。'),
+  sessionIdleMinutes: Schema.natural().default(120)
+    .description('聊天模式下会话空闲多久释放；0 表示不主动释放。改动需重载插件。'),
+  maxSessions: Schema.natural().min(1).default(20)
+    .description('聊天模式下同时保留的 Agent 会话上限。改动需重载插件。'),
+  enableTools: Schema.boolean().default(true)
+    .description('聊天模式下群会话是否可以使用工具（关掉则纯聊天）。改动需重载插件。'),
   replyPrefix: Schema.string().default('').volatile()
     .description('每条回复的前缀文案，留空不带前缀。'),
 

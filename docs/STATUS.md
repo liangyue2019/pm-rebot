@@ -120,10 +120,17 @@ export function volatileForm(schema) {
 
 对应实现：
 - `Config` 里给要能在线改的字段加了 `.volatile()`；`apiBase` / `tokenUrl` / `intents` / `issueRoute`
-  刻意**不**加（路由与网关在激活时固定，在线改不生效，不该假装能改）。
+  以及「会话」那 9 项**不声明** volatile：它们或者在激活时固定，或只在聊天模式
+  （`issueMode=false`）与新会话创建时有意义，在线改不会生效，就不该出现在表单里。
 - `resolveConfig` 用 `unwrapVolatile()` 解包；`apply` 里 `config` 是 `let`，并订阅
   `settings/document-updated` 重新解析，所以热更新对闭包立即生效。
 - `ConfigPanel` 只渲染 `form.state.value` 里存在的字段，避免对未投影字段写回空值。
+
+表单现有四组：**凭据 / 连接与网关 / 问题面板 / 自动修复流水线**。
+「会话」整组已移除（2026-12-08）：默认 `issueMode=true` 时插件走 `triage()` →
+`ctx.llm.stream()` 分类，**不创建任何 Agent 会话**，所以 `agentPreset`/`workspace`/
+`runTimeoutSeconds`/`sessionIdleMinutes`/`maxSessions`/`enableTools` 全部空转；
+`provider`/`model`/`maxReplyChars` 虽仍有效，但按「不可在线改」处理，改为只在 YAML 里配。
 
 ## 入口
 
