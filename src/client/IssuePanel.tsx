@@ -30,10 +30,11 @@ const SEVERITY_META: Record<IssueSeverity, { label: string; color: string }> = {
 const STATUS_META: Record<IssueStatus, { label: string; color: string }> = {
   open: { label: '待处理', color: 'gold' },
   doing: { label: '处理中', color: 'blue' },
+  review: { label: '待审核', color: 'purple' },
   done: { label: '已完成', color: 'green' },
 }
 
-const FILTERS = ['all', 'open', 'doing', 'done'] as const
+const FILTERS = ['all', 'open', 'doing', 'review', 'done'] as const
 type Filter = (typeof FILTERS)[number]
 
 /** 流水线阶段的中文名与颜色。 */
@@ -261,7 +262,7 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
 
   const counts = useMemo(() => {
     const source = Array.isArray(board?.issues) ? board.issues : []
-    const result: Record<Filter, number> = { all: source.length, open: 0, doing: 0, done: 0 }
+    const result: Record<Filter, number> = { all: source.length, open: 0, doing: 0, review: 0, done: 0 }
     for (const issue of source) result[issue.status] += 1
     return result
   }, [board])

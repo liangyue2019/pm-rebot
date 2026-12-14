@@ -64,7 +64,7 @@ export interface ClientContext {
 
 export type IssueKind = 'bug' | 'optimization' | 'question' | 'other'
 export type IssueSeverity = 'high' | 'medium' | 'low'
-export type IssueStatus = 'open' | 'doing' | 'done'
+export type IssueStatus = 'open' | 'doing' | 'review' | 'done'
 
 export interface IssueMedia {
   file: string
@@ -140,6 +140,9 @@ export interface IssuePipeline {
   prUrl?: string
   /** 自动创建的 PR 编号（api 模式）。 */
   prNumber?: number
+  /** PR 审核状态（approved / merged 等）。 */
+  prState?: string
+  prApprovedAt?: number
   publishedAt?: number
 }
 

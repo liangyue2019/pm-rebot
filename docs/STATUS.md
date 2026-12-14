@@ -190,6 +190,14 @@ export function volatileForm(schema) {
 
 状态机：`analyzing → analyzed → fixing → fixed → pr_ready`（失败为 `failed`/`fix_failed`）。
 
+问题状态的自动流转（`open/doing/review/done`）：
+- 分析完成（pipeline `analyzed`）→ 若问题仍是 `open` 则改为 `doing`（处理中）；
+- 自动创建 PR 成功（记录 `prNumber`）→ 改为 `review`（待审核）；
+- 插件每 60 秒调用 GitHub API 检查带 PR 的问题（`syncPrStates`）：PR 审核通过（至少一个
+  APPROVED 且没有 CHANGES_REQUESTED）或已合并 → `done`（已完成）；
+- 启动时 `backfillIssueStatuses()` 会按现有 pipeline 补齐旧问题状态（#1/#3 → doing，#5 → review）。
+  注意：自动创建的是 draft PR，draft 状态无法被 approve，需要手动 mark ready 后再 review。
+
 实测（问题 #5「调用统计看板记住上次选择的时间范围」，agent-usage-statistics@v0.1.0）：
 分析 20 秒完成；修复 40 秒完成，改动 `client.js`（+46/-4），提交 `e15dd46b`，
 远端分支 `fix/issue-5` 已存在；compare 链接：

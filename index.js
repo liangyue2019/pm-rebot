@@ -1957,14 +1957,16 @@ export function apply(ctx, rawConfig) {
       // 工具已经回写过就不覆盖。
       if (!current || current.pipeline?.status !== 'analyzing') return
       const text = lastAssistantText(agent.session)
+      const analyzed = text.length > 0
       patchIssue(issueId, {
         pipeline: {
           ...(current.pipeline ?? {}),
-          status: text.length > 0 ? 'analyzed' : 'failed',
+          status: analyzed ? 'analyzed' : 'failed',
           summary: text.slice(0, 6000),
-          ...(text.length > 0 ? {} : { error: '分析会话结束但没有产出文本' }),
+          ...(analyzed ? {} : { error: '分析会话结束但没有产出文本' }),
           finishedAt: Date.now(),
         },
+        ...(analyzed && current.status === 'open' ? { status: 'doing' } : {}),
       })
       log(ctx, 'info', `问题 #${issueId} 分析会话结束，已从会话记录回写结论`)
     }
@@ -2451,6 +2453,7 @@ export function apply(ctx, rawConfig) {
             error: undefined,
             publishedAt: Date.now(),
           },
+          ...(issue.status === 'done' ? {} : { status: 'review' }),
         })
         log(ctx, 'info', `问题 #${issueId} 已自动创建 PR #${created.number}：${created.url}`)
         return { ok: true, prUrl: created.url, branch: pipeline.fixBranch, number: created.number }
@@ -2733,6 +2736,115 @@ export function apply(ctx, rawConfig) {
     }))
   }
 
+  // ── 问题状态流转：已分析→处理中；有 PR→待审核；PR 审核通过/已合并→已完成 ──
+
+  /**
+   * 读取 GitHub PR 的审核状态。
+   * @param {object} issue 问题记录。
+   * @param {string} token GitHub token。
+   * @returns {Promise<{ approved: boolean, merged: boolean, state?: string } | undefined>}
+   */
+  async function fetchPrReviewState(issue, token) {
+    const parts = repoCoordinates(config.autoFix.repoUrl)
+    const number = issue.pipeline?.prNumber
+    if (!parts || parts.host !== 'github.com' || !number) return undefined
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: 'application/vnd.github+json',
+      'x-github-api-version': '2022-11-28',
+      'user-agent': 'dsh-qq-bot',
+    }
+    const pullRes = await fetch(`https://api.github.com/repos/${parts.owner}/${parts.repo}/pulls/${number}`, { headers })
+    if (!pullRes.ok) return undefined
+    const pull = await pullRes.json()
+    if (pull?.merged === true) return { approved: true, merged: true, state: 'merged' }
+    if (pull?.state === 'closed') return { approved: false, merged: false, state: 'closed' }
+    const reviewsRes = await fetch(
+      `https://api.github.com/repos/${parts.owner}/${parts.repo}/pulls/${number}/reviews?per_page=100`,
+      { headers },
+    )
+    if (!reviewsRes.ok) return { approved: false, merged: false, state: pull?.state }
+    const reviews = await reviewsRes.json()
+    const latest = new Map()
+    for (const review of Array.isArray(reviews) ? reviews : []) {
+      const login = review?.user?.login
+      if (!login) continue
+      const submitted = String(review?.submitted_at ?? '')
+      const previous = latest.get(login)
+      if (!previous || submitted >= previous.submitted) {
+        latest.set(login, { submitted, state: String(review?.state ?? '').toUpperCase() })
+      }
+    }
+    const states = [...latest.values()].map((entry) => entry.state)
+    const approved = states.includes('APPROVED') && !states.includes('CHANGES_REQUESTED')
+    return { approved, merged: false, state: pull?.state }
+  }
+
+  /** 把流水线状态映射回问题状态（本地幂等，不访问网络）。 */
+  function backfillIssueStatuses() {
+    const board = loadBoard()
+    let changed = false
+    for (const issue of board.issues) {
+      const pipeline = issue.pipeline
+      if (!pipeline) continue
+      let next = issue.status
+      if (pipeline.prNumber && next !== 'done') next = 'review'
+      else if (pipeline.status === 'analyzed' && next === 'open') next = 'doing'
+      if (next !== issue.status) {
+        issue.status = next
+        issue.updatedAt = Date.now()
+        changed = true
+      }
+    }
+    if (changed) saveBoard(board)
+  }
+
+  /** 轮询待审核 PR 的 review 状态；审核通过或已合并后标记为已完成。 */
+  let prPollBusy = false
+  async function syncPrStates() {
+    if (prPollBusy) return
+    const board = loadBoard()
+    const pending = board.issues.filter((issue) => issue.pipeline?.prNumber)
+    if (pending.length === 0) return
+    prPollBusy = true
+    try {
+      const token = await resolveGithubToken()
+      if (token.length === 0) return
+      for (const issue of pending) {
+        if (issue.status === 'done') continue
+        try {
+          const state = await fetchPrReviewState(issue, token)
+          if (!state) continue
+          if (state.approved || state.merged) {
+            patchIssue(issue.id, {
+              status: 'done',
+              pipeline: {
+                ...issue.pipeline,
+                prState: state.merged ? 'merged' : 'approved',
+                prApprovedAt: Date.now(),
+              },
+            })
+            log(ctx, 'info', `问题 #${issue.id} 的 PR 已${state.merged ? '合并' : '审核通过'}，标记为已完成`)
+          } else if (issue.status !== 'review') {
+            patchIssue(issue.id, { status: 'review' })
+          }
+        } catch (error) {
+          log(ctx, 'warn', `检查 PR 状态失败（问题 #${issue.id}）：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    } finally {
+      prPollBusy = false
+    }
+  }
+
+  backfillIssueStatuses()
+  ctx.effect(() => {
+    const timer = setInterval(() => { void syncPrStates() }, 60_000)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => { clearInterval(timer) }
+  })
+  void syncPrStates()
+
   const gateway = new QqGateway({ api, config, ctx, onMessage: handleMessage })
 
   if (config.enableTools) {
@@ -2809,7 +2921,7 @@ export function apply(ctx, rawConfig) {
             description: 'list 为只读查询；update 修改一条问题的状态。',
           },
           id: { type: 'integer', description: 'update 时的目标问题编号。' },
-          status: { type: 'string', description: 'update 时的新状态：open（待处理）/ doing（处理中）/ done（已完成）。' },
+          status: { type: 'string', description: 'update 时的新状态：open（待处理）/ doing（处理中）/ review（待审核）/ done（已完成）。' },
           kind: { type: 'string', description: 'list 时可选的类型过滤：bug / optimization / other。' },
         },
         required: ['action'],
@@ -2834,7 +2946,7 @@ export function apply(ctx, rawConfig) {
           const id = Number(args?.id)
           const status = str(args?.status)
           if (!Number.isFinite(id) || id <= 0) return { ok: false, count: 0, summary: 'id 必须是正整数' }
-          if (!['open', 'doing', 'done'].includes(status)) return { ok: false, count: 0, summary: 'status 只能是 open / doing / done' }
+          if (!['open', 'doing', 'review', 'done'].includes(status)) return { ok: false, count: 0, summary: 'status 只能是 open / doing / review / done' }
           const issue = updateIssue(id, status)
           if (!issue) return { ok: false, count: 0, summary: `没有编号为 ${id} 的问题` }
           return { ok: true, count: 1, summary: `#${issue.id} 已改为 ${issue.status}：${issue.title}` }
@@ -2902,7 +3014,10 @@ export function apply(ctx, rawConfig) {
           ...(action === 'fail' ? { error: str(args?.note) || '分析会话报告失败' } : {}),
           finishedAt: Date.now(),
         }
-        patchIssue(id, { pipeline })
+        patchIssue(id, {
+          pipeline,
+          ...(action === 'report' && issue.status === 'open' ? { status: 'doing' } : {}),
+        })
         return {
           ok: true,
           summary: action === 'report'
