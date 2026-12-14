@@ -42,6 +42,10 @@ const PIPELINE_META: Record<string, { label: string; color: string }> = {
   analyzing: { label: '分析中', color: 'processing' },
   analyzed: { label: '已分析', color: 'green' },
   failed: { label: '分析失败', color: 'red' },
+  fixing: { label: '修复中', color: 'processing' },
+  fixed: { label: '已修复（待推送）', color: 'gold' },
+  pr_ready: { label: '可创建 PR', color: 'green' },
+  fix_failed: { label: '修复失败', color: 'red' },
 }
 
 /** 次要文字。 */
@@ -53,9 +57,12 @@ function Muted({ children, size = 12 }: { children: React.ReactNode; size?: numb
 function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
   const [open, setOpen] = useState(false)
   const meta = PIPELINE_META[pipeline.status] ?? { label: pipeline.status, color: 'default' }
-  const text = (pipeline.summary ?? '').trim() || (pipeline.error ?? '').trim()
+  const analysisText = (pipeline.summary ?? '').trim()
+  const fixText = (pipeline.fixSummary ?? '').trim()
+  const text = [analysisText, fixText].filter(Boolean).join('\n\n') || (pipeline.error ?? '').trim()
   const limit = 140
   const collapsible = text.length > limit
+  const hasFix = Boolean(pipeline.fixBranch || pipeline.fixCommitShort || pipeline.prUrl)
   return (
     <div style={{ border: `1px solid ${BORDER}`, borderRadius: 6, padding: '8px 10px', background: '#fafbfc' }}>
       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -79,6 +86,21 @@ function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
           {open || !collapsible ? text : `${text.slice(0, limit)}…`}
         </div>
       ) : null}
+      {pipeline.error && text !== pipeline.error.trim() ? (
+        <div style={{ fontSize: 12, lineHeight: 1.5, marginTop: 6, color: '#c53030' }}>{pipeline.error}</div>
+      ) : null}
+      {hasFix ? (
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 11, color: INK_TERTIARY, marginTop: 6 }}>
+          {pipeline.fixBranch ? <span>分支 {pipeline.fixBranch}</span> : null}
+          {pipeline.fixCommitShort ? <span>提交 {pipeline.fixCommitShort}</span> : null}
+          {Array.isArray(pipeline.fixFiles) && pipeline.fixFiles.length > 0 ? (
+            <span>改动 {pipeline.fixFiles.length} 个文件</span>
+          ) : null}
+          {pipeline.prUrl ? (
+            <a href={pipeline.prUrl} target="_blank" rel="noreferrer">打开 PR 创建页</a>
+          ) : null}
+        </div>
+      ) : null}
       {open && Array.isArray(pipeline.files) && pipeline.files.length > 0 ? (
         <div style={{ fontSize: 11, color: INK_TERTIARY, marginTop: 6 }}>
           相关文件：{pipeline.files.join('、')}
@@ -94,20 +116,32 @@ function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
 }
 
 /** 一条问题：antd Card。 */
-function IssueCard({ issue, autofixReady, busy, onAnalyze }: {
+function IssueCard({ issue, autofixReady, busyKind, onAnalyze, onFix, onPublish }: {
   issue: Issue
   autofixReady: boolean
-  busy: boolean
+  busyKind: 'analyze' | 'fix' | 'publish' | null
   onAnalyze: (id: number) => void
+  onFix: (id: number) => void
+  onPublish: (id: number) => void
 }) {
   const kind = KIND_META[issue.kind] ?? KIND_META.other
   const status = STATUS_META[issue.status] ?? STATUS_META.open
   const severity = issue.severity ? SEVERITY_META[issue.severity] : undefined
   const pipeline = issue.pipeline
   const media = Array.isArray(issue.media) ? issue.media : []
+  const pipelineStatus = pipeline?.status
   const canAnalyze = autofixReady
-    && pipeline?.status !== 'analyzing'
-    && pipeline?.status !== 'preparing'
+    && !pipeline?.fixBranch
+    && pipelineStatus !== 'analyzing'
+    && pipelineStatus !== 'preparing'
+    && pipelineStatus !== 'fixing'
+  const canFix = autofixReady
+    && Boolean(pipeline?.worktree)
+    && (pipelineStatus === 'analyzed' || pipelineStatus === 'fix_failed')
+  const canPublish = autofixReady
+    && pipelineStatus === 'fixed'
+    && Boolean(pipeline?.fixBranch)
+  const busy = busyKind !== null
 
   return (
     <Card
@@ -125,8 +159,20 @@ function IssueCard({ issue, autofixReady, busy, onAnalyze }: {
           <Muted size={11}>{new Date(issue.createdAt).toLocaleString()}</Muted>
         </div>
       )}
-      extra={canAnalyze
-        ? <Button size="small" loading={busy} onClick={() => onAnalyze(issue.id)}>分析</Button>
+      extra={canAnalyze || canFix || canPublish
+        ? (
+          <Space size={6}>
+            {canAnalyze ? (
+              <Button size="small" loading={busyKind === 'analyze'} disabled={busy} onClick={() => onAnalyze(issue.id)}>分析</Button>
+            ) : null}
+            {canFix ? (
+              <Button size="small" type="primary" loading={busyKind === 'fix'} disabled={busy} onClick={() => onFix(issue.id)}>修复</Button>
+            ) : null}
+            {canPublish ? (
+              <Button size="small" type="primary" loading={busyKind === 'publish'} disabled={busy} onClick={() => onPublish(issue.id)}>提交 PR</Button>
+            ) : null}
+          </Space>
+        )
         : null}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -179,7 +225,7 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [analyzing, setAnalyzing] = useState<number | null>(null)
+  const [busy, setBusy] = useState<{ id: number; kind: 'analyze' | 'fix' | 'publish' } | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -223,22 +269,23 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
     label: `${value === 'all' ? '全部' : STATUS_META[value].label} ${counts[value]}`,
   }))
 
-  /** 启动一条问题的只读分析；结束后立即刷新面板。 */
-  const analyze = useCallback(async (id: number) => {
-    setAnalyzing(id)
+  /** POST 一个流水线动作，结束后立即刷新面板。 */
+  const runAction = useCallback(async (kind: 'analyze' | 'fix' | 'publish', id: number) => {
+    setBusy({ id, kind })
     try {
-      const response = await fetch('/qq-bot/analyze', {
+      const route = kind === 'analyze' ? '/qq-bot/analyze' : kind === 'fix' ? '/qq-bot/fix' : '/qq-bot/publish'
+      const response = await fetch(route, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ id }),
       })
       const result = await response.json() as { ok?: boolean; message?: string }
-      if (result.ok !== true) setError(result.message ?? `分析启动失败（HTTP ${response.status}）`)
+      if (result.ok !== true) setError(result.message ?? `操作失败（HTTP ${response.status}）`)
       else setError('')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setAnalyzing(null)
+      setBusy(null)
       void load()
     }
   }, [load])
@@ -273,7 +320,7 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
 
       <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 12 }}>
         {error ? (
-          <Alert type="error" showIcon message="读取失败" description={error} />
+          <Alert type="error" showIcon message="出错了" description={error} />
         ) : board === null ? (
           <div style={{ padding: 24, textAlign: 'center' }}><Spin /></div>
         ) : counts.all === 0 ? (
@@ -295,8 +342,10 @@ export default function IssuePanel({ ctx }: { ctx?: ClientContext }) {
                 key={issue.id}
                 issue={issue}
                 autofixReady={autofixReady}
-                busy={analyzing === issue.id}
-                onAnalyze={(id) => { void analyze(id) }}
+                busyKind={busy?.id === issue.id ? busy.kind : null}
+                onAnalyze={(id) => { void runAction('analyze', id) }}
+                onFix={(id) => { void runAction('fix', id) }}
+                onPublish={(id) => { void runAction('publish', id) }}
               />
             ))}
           </div>

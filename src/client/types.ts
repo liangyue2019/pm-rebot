@@ -98,7 +98,10 @@ export interface Issue {
 }
 
 /** 流水线阶段。 */
-export type PipelineStatus = 'preparing' | 'analyzing' | 'analyzed' | 'failed'
+export type PipelineStatus =
+  | 'preparing' | 'analyzing' | 'analyzed'
+  | 'fixing' | 'fixed' | 'pr_ready' | 'fix_failed'
+  | 'failed'
 
 /** 一条问题的流水线状态。 */
 export interface IssuePipeline {
@@ -107,7 +110,9 @@ export interface IssuePipeline {
   ref?: string
   refKind?: 'tag' | 'commit'
   baseBranch?: string
-  /** 只读工作区路径。 */
+  /** 基准提交（完整 sha），修复提交从它起算。 */
+  baseSha?: string
+  /** 工作区路径。 */
   worktree?: string
   /** 分析会话 id。 */
   sessionId?: string
@@ -118,6 +123,22 @@ export interface IssuePipeline {
   error?: string
   startedAt?: number
   finishedAt?: number
+  /** 修复分支名，如 fix/issue-5。 */
+  fixBranch?: string
+  /** 修复会话 id。 */
+  fixSessionId?: string
+  /** 修复提交的完整 sha 与短 sha。 */
+  fixCommit?: string
+  fixCommitShort?: string
+  /** 修复会话改动的文件列表。 */
+  fixFiles?: string[]
+  /** 修复会话的结论文本。 */
+  fixSummary?: string
+  fixStartedAt?: number
+  fixFinishedAt?: number
+  /** compare 链接（PR 通道 C：推分支后由人点开创建 PR）。 */
+  prUrl?: string
+  publishedAt?: number
 }
 
 export interface Board {

@@ -157,6 +157,35 @@ export function volatileForm(schema) {
 - 版本解析仍用 `git tag --merged`（需要本地缓存仓库）；探测接口是近似版。
 - 分析会话跑在默认 preset 下，工具集未收窄；M2 应换成专用 preset（只读 + 禁 git 写操作）。
 
+## M2 / M3-C：代码修复与 compare 链接（已跑通）
+
+用户手动在分析完成后点「修复」（`POST /qq-bot/fix {"id":N}`），流程：
+
+1. `startFix`：校验 pipeline 状态（需 `analyzed`/`fix_failed`），工作区必须 `clean`；
+   在 worktree 上建/切分支 `fix/issue-<id>`（基于解析出的 `baseSha`）。
+2. `spawnFixSession`：同一个 worktree 里起新会话；brief 包含问题原文 + 上一阶段分析结论，
+   要求只改工作区内的文件、不要自己 commit/push。
+3. `watchFixSession`（会话空闲时触发）：`git add -A` + `git commit -m "fix(#N): …"`
+   （插件用 `-c user.name=qq-bot` 显式身份），记录 `fixCommit`/`fixFiles`/`fixSummary`；
+   如果没有产生改动则 `fix_failed`。
+4. `publishFix`（PR 通道 C）：`git push <repoUrl> HEAD:refs/heads/fix/issue-<id>`，
+   成功后生成 GitHub compare 链接 `https://github.com/<owner>/<repo>/compare/<base>...<branch>?expand=1`，
+   状态置 `pr_ready`；推送失败保留 `fixed` 状态 + 错误，面板显示「提交 PR」可重试（`POST /qq-bot/publish`）。
+
+状态机：`analyzing → analyzed → fixing → fixed → pr_ready`（失败为 `failed`/`fix_failed`）。
+
+实测（问题 #5「调用统计看板记住上次选择的时间范围」，agent-usage-statistics@v0.1.0）：
+分析 20 秒完成；修复 40 秒完成，改动 `client.js`（+46/-4），提交 `e15dd46b`，
+远端分支 `fix/issue-5` 已存在；compare 链接：
+`https://github.com/liangyue2019/agent-usage-statistics/compare/main...fix/issue-5?expand=1`。
+
+已知限制：
+- 修复会话仍用默认 preset（没有强制的只读/写边界），靠提示词 + 工作区隔离约束；M3 后续应上专用 preset。
+- 没有自动化测试的仓库无法自动验证修复，只能靠会话自检 + 人工 review；`testCommand` 配置项尚未在插件侧自动执行。
+- PR 通道 C 只生成 compare 链接，实际点「Create pull request」仍需人工一次确认；自动开 PR 需要后续接入 PAT/gh。
+- `/qq-bot/*` HTTP 路由受 Host 登录令牌保护（401）；浏览器面板已登录可直接调用，脚本/curl 需带登录 cookie 或 token。
+- 新增调试/编排工具 `qq_autofix`（action: analyze/fix/publish, id），便于 agent 侧触发同一套流程。
+
 
 ## 入口
 

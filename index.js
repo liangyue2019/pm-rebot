@@ -1980,6 +1980,9 @@ export function apply(ctx, rawConfig) {
     if (config.autoFix.repoUrl.length === 0) return { ok: false, message: '未配置仓库地址（autoFix.repoUrl）' }
     const issue = loadBoard().issues.find((entry) => entry.id === id)
     if (!issue) return { ok: false, message: `没有问题 #${id}` }
+    if (issue.pipeline?.fixBranch) {
+      return { ok: false, message: `问题 #${id} 已有修复分支（${issue.pipeline.fixBranch}），不能重新分析` }
+    }
     if (issue.pipeline?.status === 'analyzing' || issue.pipeline?.status === 'preparing') {
       return { ok: false, message: `问题 #${id} 正在处理中（${issue.pipeline.status}）` }
     }
@@ -1991,6 +1994,7 @@ export function apply(ctx, rawConfig) {
       if (!version) {
         throw new Error(`无法解析版本（deployRef=${config.autoFix.deployRef}）：仓库在该分支上没有可用 tag，或正则不匹配`)
       }
+      const baseSha = (await runGit(['rev-parse', `${version.ref}^{commit}`], dir)).trim()
       const worktree = await prepareWorktree(dir, id, version.ref)
       const sessionId = await spawnAnalysisSession(issue, worktree, version.ref)
       const shortRef = version.kind === 'commit' ? version.ref.slice(0, 8) : version.ref
@@ -2000,6 +2004,7 @@ export function apply(ctx, rawConfig) {
           baseBranch: base,
           refKind: version.kind,
           ref: shortRef,
+          baseSha,
           worktree,
           sessionId,
           startedAt: Date.now(),
@@ -2011,6 +2016,301 @@ export function apply(ctx, rawConfig) {
       const message = error instanceof Error ? error.message : String(error)
       patchIssue(id, { pipeline: { status: 'failed', error: message, finishedAt: Date.now() } })
       log(ctx, 'error', `问题 #${id} 分析启动失败：${message}`)
+      return { ok: false, message }
+    }
+  }
+
+  // ── M2：代码修复 · M3：推送分支并生成 PR 比较链接 ───────────────
+
+  /**
+   * 从仓库地址里取出 owner / repo / host。
+   * @param {string} url git 地址（git@host:owner/repo 或 https://host/owner/repo）。
+   * @returns {{ host: string, owner: string, repo: string } | undefined}
+   */
+  function repoCoordinates(url) {
+    let host = ''
+    let path = ''
+    const ssh = /^git@([^:]+):(.+)$/.exec(str(url).trim())
+    if (ssh) {
+      host = ssh[1]
+      path = ssh[2]
+    } else {
+      try {
+        const parsed = new URL(str(url).trim())
+        host = parsed.hostname
+        path = parsed.pathname.replace(/^\//, '')
+      } catch {
+        return undefined
+      }
+    }
+    path = path.replace(/\.git$/i, '').replace(/\/+$/, '')
+    const parts = path.split('/').filter(Boolean)
+    if (host.length === 0 || parts.length < 2) return undefined
+    return { host, owner: parts[0], repo: parts[1] }
+  }
+
+  /**
+   * 生成 GitHub 的 compare 链接（PR 通道 C：推送分支后由人点开创建 PR）。
+   * @param {string} url 仓库地址。
+   * @param {string} base 基线分支。
+   * @param {string} branch 修复分支。
+   * @returns {string | undefined}
+   */
+  function compareUrl(url, base, branch) {
+    const parts = repoCoordinates(url)
+    if (!parts) return undefined
+    const encodeBranch = (name) => name.split('/').map(encodeURIComponent).join('/')
+    return `https://${parts.host}/${parts.owner}/${parts.repo}/compare/${encodeBranch(base)}...${encodeBranch(branch)}?expand=1`
+  }
+
+  /**
+   * 修复会话的任务说明。
+   * @param {object} issue 问题记录。
+   * @param {string} worktree 工作区路径。
+   * @param {string} branch 修复分支名。
+   * @param {string} ref 基准版本。
+   * @param {object} analysis 分析阶段的 pipeline。
+   * @returns {string}
+   */
+  function fixBrief(issue, worktree, branch, ref, analysis) {
+    const label = KIND_LABELS[issue.kind] ?? issue.kind
+    const analysisText = analysis?.summary || analysis?.error || ''
+    return [
+      '你是「代码修复会话」：在给定工作区里实现一条问题记录的修复或改进。',
+      '',
+      `## 问题 #${issue.id}`,
+      `- 类型：${label}`,
+      `- 标题：${issue.title}`,
+      issue.summary ? `- 摘要：${issue.summary}` : '',
+      issue.sourceText ? `- 原始消息：${String(issue.sourceText).slice(0, 1500)}` : '',
+      '',
+      '## 上一阶段的只读分析结论',
+      analysisText ? String(analysisText).slice(0, 4000) : '（没有分析结论，请自行定位）',
+      '',
+      '## 工作区与分支',
+      `- 工作区：${worktree}（你的工作目录）`,
+      `- 分支：${branch}（基于 ${ref}）`,
+      config.autoFix.testCommand ? `- 测试命令：${config.autoFix.testCommand}` : '',
+      '',
+      '## 要求',
+      '1. 只修改这个工作区里的文件；不要改 .github、CI 配置、依赖锁文件或任何密钥。',
+      '2. 不要执行 git commit / push / merge / reset / checkout 等会改写历史或切换分支的命令；提交由插件负责。',
+      '3. 先复现或确认问题（bug 给出最小复现；优化说明改动前后的差异），再动手。',
+      '4. 实现修复；有测试或检查命令就跑，并贴出结果。',
+      '5. 结束时说明：改了哪些文件、怎么验证的、还有什么风险或未验证项。',
+      '6. 如果发现无法在当前仓库内处理，不要勉强修改，直接说明原因。',
+    ].join('\n')
+  }
+
+  /**
+   * 会话结束时收尾：检查改动 → 提交 → 推送 → 生成 compare 链接。
+   * @param {number} issueId 问题编号。
+   * @param {object | undefined} agent 修复会话的 agent。
+   * @param {string} worktree 工作区路径。
+   * @param {string} branch 分支名。
+   * @param {string} baseSha 基准提交。
+   */
+  function watchFixSession(issueId, agent, worktree, branch, baseSha) {
+    if (!agent || typeof agent.whenIdle !== 'function') return
+    const finish = async () => {
+      const currentIssue = loadBoard().issues.find((entry) => entry.id === issueId)
+      const current = currentIssue?.pipeline
+      if (!current || current.status !== 'fixing') return
+      const summary = lastAssistantText(agent.session).slice(0, 6000)
+      try {
+        let head = (await runGit(['rev-parse', 'HEAD'], worktree)).trim()
+        const statusOut = (await runGit(['status', '--porcelain'], worktree)).trim()
+        if (statusOut.length > 0) {
+          await runGit(['add', '-A'], worktree)
+          await runGit([
+            '-c', 'user.name=qq-bot',
+            '-c', 'user.email=qq-bot@localhost',
+            'commit', '-m', `fix(#${issueId}): ${currentIssue.title}`.slice(0, 120),
+          ], worktree)
+          head = (await runGit(['rev-parse', 'HEAD'], worktree)).trim()
+        }
+        const files = (await runGit(['diff', '--name-only', `${baseSha}..HEAD`], worktree))
+          .split('\n').map((line) => line.trim()).filter(Boolean)
+        if (files.length === 0 || head === baseSha) {
+          patchIssue(issueId, {
+            pipeline: {
+              ...current,
+              status: 'fix_failed',
+              fixSummary: summary,
+              error: '修复会话结束但没有产生代码改动',
+              fixFinishedAt: Date.now(),
+            },
+          })
+          log(ctx, 'warn', `问题 #${issueId} 修复会话结束但没有改动`)
+          return
+        }
+        patchIssue(issueId, {
+          pipeline: {
+            ...current,
+            status: 'fixed',
+            fixBranch: branch,
+            fixCommit: head,
+            fixCommitShort: head.slice(0, 8),
+            fixFiles: files,
+            fixSummary: summary,
+            fixFinishedAt: Date.now(),
+            error: undefined,
+          },
+        })
+        log(ctx, 'info', `问题 #${issueId} 修复完成：${files.length} 个文件，提交 ${head.slice(0, 8)}`)
+        await publishFix(issueId)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        patchIssue(issueId, {
+          pipeline: {
+            ...current,
+            status: 'fix_failed',
+            fixSummary: summary,
+            error: message,
+            fixFinishedAt: Date.now(),
+          },
+        })
+        log(ctx, 'error', `问题 #${issueId} 修复收尾失败：${message}`)
+      }
+    }
+    agent.whenIdle().then(finish, (error) => {
+      log(ctx, 'warn', `等待修复会话结束失败：${error instanceof Error ? error.message : String(error)}`)
+      finish()
+    })
+  }
+
+  /**
+   * 创建修复会话并投递任务。
+   * @param {object} issue 问题记录。
+   * @param {string} worktree 工作区路径。
+   * @param {string} branch 分支名。
+   * @param {string} ref 基准版本。
+   * @param {object} analysis 分析阶段的 pipeline。
+   * @param {string} baseSha 基准提交。
+   * @returns {Promise<string>} 会话 id。
+   */
+  async function spawnFixSession(issue, worktree, branch, ref, analysis, baseSha) {
+    const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+    if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
+      throw new Error('当前环境没有 sessionController，无法创建修复会话')
+    }
+    const created = await controller.create({ cwd: worktree })
+    const sessionId = created?.sessionId
+    if (!sessionId) throw new Error('创建修复会话失败：没有返回 sessionId')
+    let agent
+    try {
+      const resolved = await controller.resolveAgent(sessionId)
+      agent = resolved?.agent
+      const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined
+      if (agent?.session && typeof titles?.rename === 'function') {
+        titles.rename(agent.session, `[#${issue.id}] 修复: ${issue.title}`.slice(0, 80))
+      }
+    } catch (error) {
+      log(ctx, 'warn', `修复会话初始化失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    await controller.prompt({
+      requestId: randomUUID(),
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: fixBrief(issue, worktree, branch, ref, analysis) }],
+    }, new AbortController().signal)
+    watchFixSession(issue.id, agent, worktree, branch, baseSha)
+    return sessionId
+  }
+
+  /**
+   * 推送修复分支到远端并生成 compare 链接。
+   * @param {number} issueId 问题编号。
+   * @returns {Promise<object>} 结果。
+   */
+  async function publishFix(issueId) {
+    const issue = loadBoard().issues.find((entry) => entry.id === issueId)
+    const pipeline = issue?.pipeline
+    if (!pipeline?.fixBranch || !pipeline?.fixCommit) {
+      return { ok: false, message: '还没有可推送的修复提交' }
+    }
+    if (pipeline.status === 'pr_ready' && pipeline.prUrl) {
+      return { ok: true, prUrl: pipeline.prUrl, branch: pipeline.fixBranch }
+    }
+    const worktree = pipeline.worktree
+    if (!worktree || !existsSync(worktree)) {
+      return { ok: false, message: '修复工作区不存在' }
+    }
+    try {
+      await runGit(['push', config.autoFix.repoUrl, `HEAD:refs/heads/${pipeline.fixBranch}`], worktree)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      patchIssue(issueId, {
+        pipeline: { ...pipeline, status: 'fixed', error: `推送失败：${message}`, fixFinishedAt: Date.now() },
+      })
+      return { ok: false, message: `推送失败：${message}` }
+    }
+    const base = pipeline.baseBranch || config.autoFix.baseBranch || 'main'
+    const prUrl = compareUrl(config.autoFix.repoUrl, base, pipeline.fixBranch)
+    patchIssue(issueId, {
+      pipeline: { ...pipeline, status: 'pr_ready', prUrl, error: undefined, publishedAt: Date.now() },
+    })
+    log(ctx, 'info', `问题 #${issueId} 已推送分支 ${pipeline.fixBranch}：${prUrl ?? '(无链接)'}`)
+    return { ok: true, prUrl, branch: pipeline.fixBranch }
+  }
+
+  /**
+   * 为一条问题启动修复：建/切修复分支 → 起修复会话（改动由插件提交并推送）。
+   * @param {number} id 问题编号。
+   * @returns {Promise<object>} 结果。
+   */
+  async function startFix(id) {
+    if (!config.autoFix.enabled) return { ok: false, message: '自动修复流水线未启用：请先在设置里打开 autoFix.enabled' }
+    if (config.autoFix.repoUrl.length === 0) return { ok: false, message: '未配置仓库地址（autoFix.repoUrl）' }
+    const issue = loadBoard().issues.find((entry) => entry.id === id)
+    if (!issue) return { ok: false, message: `没有问题 #${id}` }
+    const pipeline = issue.pipeline
+    if (!pipeline || !pipeline.worktree) {
+      return { ok: false, message: `问题 #${id} 还没有分析结果，请先分析` }
+    }
+    if (!['analyzed', 'fix_failed'].includes(pipeline.status)) {
+      const label = { fixing: '正在修复中', fixed: '已修复但尚未推送', pr_ready: '已生成 PR 链接', failed: '分析失败', analyzing: '正在分析', preparing: '正在准备' }[pipeline.status] ?? pipeline.status
+      return { ok: false, message: `问题 #${id} 当前是「${label}」，不能开始修复` }
+    }
+    try {
+      const worktree = pipeline.worktree
+      const branch = `fix/issue-${id}`
+      let baseSha = pipeline.baseSha
+      if (!baseSha) baseSha = (await runGit(['rev-parse', `${pipeline.ref}^{commit}`], worktree)).trim()
+      const dirty = (await runGit(['status', '--porcelain'], worktree)).trim()
+      if (dirty.length > 0) throw new Error('工作区有未提交的改动，无法开始修复')
+      const current = (await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktree)).trim()
+      let branchExists = false
+      try {
+        await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], worktree)
+        branchExists = true
+      } catch {
+        branchExists = false
+      }
+      if (current !== branch) {
+        if (branchExists) await runGit(['switch', branch], worktree)
+        else await runGit(['switch', '-c', branch], worktree)
+      }
+      const next = {
+        ...pipeline,
+        status: 'fixing',
+        fixBranch: branch,
+        fixStartedAt: Date.now(),
+        baseSha,
+        error: undefined,
+      }
+      patchIssue(id, { pipeline: next })
+      const sessionId = await spawnFixSession(issue, worktree, branch, pipeline.ref, pipeline, baseSha)
+      const latest = loadBoard().issues.find((entry) => entry.id === id)
+      patchIssue(id, { pipeline: { ...(latest?.pipeline ?? next), fixSessionId: sessionId } })
+      log(ctx, 'info', `问题 #${id} 已开始修复：分支 ${branch}，会话 ${sessionId}`)
+      return { ok: true, sessionId, branch }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      patchIssue(id, {
+        pipeline: { ...pipeline, status: 'fix_failed', error: message, fixFinishedAt: Date.now() },
+      })
+      log(ctx, 'error', `问题 #${id} 修复启动失败：${message}`)
       return { ok: false, message }
     }
   }
@@ -2129,6 +2429,80 @@ export function apply(ctx, rawConfig) {
         }
         try {
           const result = await startAnalysis(id)
+          send(result.ok ? 200 : 400, result)
+        } catch (error) {
+          send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    }))
+    // M2：为一条问题启动修复（需要先完成分析）。
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/qq-bot/fix',
+      handler: async (req, res) => {
+        const send = (status, payload) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        }
+        if (req.method !== 'POST') {
+          send(405, { ok: false, message: '只接受 POST' })
+          return
+        }
+        let body = {}
+        try {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          body = {}
+        }
+        const id = Number(body?.id)
+        if (!Number.isInteger(id) || id <= 0) {
+          send(400, { ok: false, message: '缺少有效的问题编号 id' })
+          return
+        }
+        try {
+          const result = await startFix(id)
+          send(result.ok ? 200 : 400, result)
+        } catch (error) {
+          send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    }))
+    // M3-C：手动重试推送并生成 compare 链接。
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/qq-bot/publish',
+      handler: async (req, res) => {
+        const send = (status, payload) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        }
+        if (req.method !== 'POST') {
+          send(405, { ok: false, message: '只接受 POST' })
+          return
+        }
+        let body = {}
+        try {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          body = {}
+        }
+        const id = Number(body?.id)
+        if (!Number.isInteger(id) || id <= 0) {
+          send(400, { ok: false, message: '缺少有效的问题编号 id' })
+          return
+        }
+        try {
+          const result = await publishFix(id)
           send(result.ok ? 200 : 400, result)
         } catch (error) {
           send(500, { ok: false, message: error instanceof Error ? error.message : String(error) })
@@ -2312,6 +2686,55 @@ export function apply(ctx, rawConfig) {
           summary: action === 'report'
             ? `已把分析结论写回问题 #${id}（${files.length} 个相关文件）`
             : `已把问题 #${id} 标记为分析失败`,
+        }
+      },
+    })
+
+    ctx.tools.register({
+      name: 'qq_autofix',
+      description: '触发自动修复流水线：analyze=只读分析一条问题；fix=在修复分支上改代码、提交并推送，返回 PR 创建链接；publish=重试推送修复分支并生成 PR 创建链接。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['analyze', 'fix', 'publish'] },
+          id: { type: 'integer', description: '问题编号。' },
+        },
+        required: ['action', 'id'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean' },
+            summary: { type: 'string' },
+          },
+          required: ['ok'],
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: value.summary ?? '' }]
+        },
+      },
+      async execute(args) {
+        const id = Number(args?.id)
+        if (!Number.isInteger(id) || id <= 0) return { ok: false, summary: 'id 必须是正整数' }
+        const action = str(args?.action)
+        try {
+          if (action === 'analyze') {
+            const result = await startAnalysis(id)
+            return { ok: result.ok === true, summary: result.ok ? `已启动分析：版本 ${result.ref}，会话 ${result.sessionId}` : String(result.message ?? '分析启动失败') }
+          }
+          if (action === 'fix') {
+            const result = await startFix(id)
+            return { ok: result.ok === true, summary: result.ok ? `已启动修复：分支 ${result.branch}，会话 ${result.sessionId}` : String(result.message ?? '修复启动失败') }
+          }
+          if (action === 'publish') {
+            const result = await publishFix(id)
+            return { ok: result.ok === true, summary: result.ok ? `已推送分支 ${result.branch}：${result.prUrl ?? '(无链接)'}` : String(result.message ?? '推送失败') }
+          }
+          return { ok: false, summary: 'action 只能是 analyze / fix / publish' }
+        } catch (error) {
+          return { ok: false, summary: error instanceof Error ? error.message : String(error) }
         }
       },
     })
