@@ -45,7 +45,6 @@ const PIPELINE_META: Record<string, { label: string; color: string }> = {
   failed: { label: '分析失败', color: 'red' },
   fixing: { label: '修复中', color: 'processing' },
   fixed: { label: '已修复（待推送）', color: 'gold' },
-  pr_ready: { label: '可创建 PR', color: 'green' },
   fix_failed: { label: '修复失败', color: 'red' },
 }
 
@@ -57,7 +56,7 @@ function Muted({ children, size = 12 }: { children: React.ReactNode; size?: numb
 /** 流水线结论：默认折叠成一段摘要，可展开看全文、相关文件与步骤。 */
 function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
   const [open, setOpen] = useState(false)
-  const meta = PIPELINE_META[pipeline.status] ?? { label: pipeline.status, color: 'default' }
+  const meta = PIPELINE_META[pipeline.status]
   const analysisText = (pipeline.summary ?? '').trim()
   const fixText = (pipeline.fixSummary ?? '').trim()
   const text = [analysisText, fixText].filter(Boolean).join('\n\n') || (pipeline.error ?? '').trim()
@@ -67,7 +66,7 @@ function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
   return (
     <div style={{ border: `1px solid ${BORDER}`, borderRadius: 6, padding: '8px 10px', background: '#fafbfc' }}>
       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
+        {meta ? <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag> : null}
         {pipeline.ref ? <Muted size={11}>版本 {pipeline.ref}</Muted> : null}
         {pipeline.sessionId ? <Muted size={11}>会话 {pipeline.sessionId.slice(0, 14)}…</Muted> : null}
         <span style={{ flex: 1 }} />
