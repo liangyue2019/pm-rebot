@@ -224,10 +224,10 @@ issue 记录里新增 `pipeline` 字段：
 建议：
 | 场景 | 默认行为 |
 | --- | --- |
-| `kind = bug` 且 `severity = 高` 且 `config.autoDispatch` 开启 | 自动派单 |
+| `autoAnalyze` 规则命中（默认 `all`） | 自动分析 |
 | 其他 | 面板卡片上出现「分析」按钮，人工点 |
 
-闸门配置项：`autoDispatch: 'off' | 'high-bug' | 'all'`（默认 `off`）。
+闸门配置项：`autoAnalyze: 'off' | 'high-bug' | 'all'`（默认 `all`，全部问题自动分析）。
 
 ### 5.2 工作区隔离
 
@@ -321,7 +321,7 @@ markReady / rerunChecks / updateBranch / findByHead / readiness / watch …`，�
     # …现有 QQ 配置…
     autoFix:
       enabled: false
-      autoDispatch: 'off'            # off | high-bug | all
+      autoAnalyze: 'all'            # off | high-bug | all（默认 all）
       maxConcurrent: 1               # 同时跑的流水线数（git 冲突 + 成本）
       repo:
         remote: 'git@github.com:owner/product.git'   # 或 https
@@ -384,7 +384,7 @@ markReady / rerunChecks / updateBranch / findByHead / readiness / watch …`，�
 
 | 风险 | 缓解 |
 | --- | --- |
-| 误判导致乱开 PR | 默认 `autoDispatch: off` + 人工点「分析」+ 只开 draft PR |
+| 误判导致乱开 PR | 只开 draft PR；修复仍可手动把关；`autoAnalyze` 可设为 `off` 或 `high-bug` |
 | 会话改错目录 | session 的 `cwd` 固定为 worktree；preset 禁止 `cd` 出界 |
 | 推送污染主分支 | 分支名强制前缀；`pre-push` 校验拒绝 `main`；不自动 merge |
 | 成本失控 | `maxConcurrent: 1` + 每子 agent token 预算 + 总时长超时（`AbortSignal` 一路贯穿） |

@@ -101,12 +101,12 @@ export const Config = Schema.object({
   autoFix: Schema.object({
     enabled: Schema.boolean().default(false)
       .description('是否允许把问题派给自动修复流水线（尚未接入，先占位）。启用时 repoUrl 必填。'),
-    autoDispatch: Schema.union([
+    autoAnalyze: Schema.union([
       Schema.const('off'),
       Schema.const('high-bug'),
       Schema.const('all'),
-    ]).default('off')
-      .description('自动派单闸门：off 只允许手动，high-bug 只派高优先级 BUG，all 全部。'),
+    ]).default('all')
+      .description('新登记的问题是否自动开始只读分析：off 仅手动，high-bug 只分析高优先级 BUG，all 全部问题（默认）。'),
     repoUrl: Schema.string().default('')
       .description('要修复的仓库地址（SSH 或 HTTPS）。启用流水线（enabled）时必填。'),
     baseBranch: Schema.string().default('')
@@ -679,9 +679,9 @@ function resolveConfig(raw) {
     // 自动修复流水线：这一版只做归一化，供 qq_bot_status 展示并留给后续里程碑使用。
     autoFix: {
       enabled: config.autoFix?.enabled === true,
-      autoDispatch: ['off', 'high-bug', 'all'].includes(str(config.autoFix?.autoDispatch))
-        ? str(config.autoFix?.autoDispatch)
-        : 'off',
+      autoAnalyze: ['off', 'high-bug', 'all'].includes(str(config.autoFix?.autoAnalyze))
+        ? str(config.autoFix?.autoAnalyze)
+        : 'all',
       repoUrl: str(config.autoFix?.repoUrl),
       baseBranch: str(config.autoFix?.baseBranch),
       deployRef: ['latest-tag', 'latest-commit', 'tag-pattern'].includes(str(config.autoFix?.deployRef))
@@ -1746,6 +1746,7 @@ export function apply(ctx, rawConfig) {
       const saved = await saveAttachments(issue.id, message.attachments)
       if (saved.length > 0) patchIssue(issue.id, { media: saved })
     }
+    enqueueAutoAnalysis(issue)
     const label = KIND_LABELS[kind] ?? kind
     const level = SEVERITY_LABELS[severity] ?? severity
     return `已登记 ${label} #${issue.id}（优先级${level}）：${issue.title}`
@@ -2070,6 +2071,57 @@ export function apply(ctx, rawConfig) {
       patchIssue(id, { pipeline: { status: 'failed', error: message, finishedAt: Date.now() } })
       log(ctx, 'error', `问题 #${id} 分析启动失败：${message}`)
       return { ok: false, message }
+    }
+  }
+
+  /**
+   * 自动分析队列：新登记的问题按 autoFix.autoAnalyze 规则自动开始只读分析。
+   * 并发由 autoFix.maxConcurrent 限制（默认 1）；不阻塞给群里的回复。
+   */
+  const analysisQueue = []
+  let activeAnalyses = 0
+
+  /**
+   * 判断这条问题是否满足自动分析规则并排队。
+   * @param {object} issue 刚登记的问题。
+   */
+  function enqueueAutoAnalysis(issue) {
+    if (!config.autoFix.enabled || config.autoFix.repoUrl.length === 0) return
+    const rule = config.autoFix.autoAnalyze
+    if (rule === 'off') return
+    if (rule === 'high-bug' && !(issue.kind === 'bug' && issue.severity === 'high')) return
+    if (rule !== 'all' && rule !== 'high-bug') return
+    analysisQueue.push(issue.id)
+    log(ctx, 'info', `问题 #${issue.id} 已加入自动分析队列（规则 ${rule}）`)
+    void pumpAnalysisQueue()
+  }
+
+  /** 等待一条问题的分析阶段结束（状态离开 preparing/analyzing），用于释放并发槽。 */
+  async function waitForAnalysisEnd(id) {
+    const deadline = Date.now() + 30 * 60_000
+    while (Date.now() < deadline) {
+      const issue = loadBoard().issues.find((entry) => entry.id === id)
+      const status = issue?.pipeline?.status
+      if (status !== 'preparing' && status !== 'analyzing') return
+      await new Promise((resolve) => setTimeout(resolve, 5_000))
+    }
+  }
+
+  /** 按并发上限逐个启动自动分析。 */
+  async function pumpAnalysisQueue() {
+    if (activeAnalyses >= Math.max(1, config.autoFix.maxConcurrent)) return
+    const id = analysisQueue.shift()
+    if (id === undefined) return
+    activeAnalyses += 1
+    try {
+      const result = await startAnalysis(id)
+      if (!result.ok) log(ctx, 'warn', `问题 #${id} 自动分析未启动：${result.message}`)
+      else await waitForAnalysisEnd(id)
+    } catch (error) {
+      log(ctx, 'error', `问题 #${id} 自动分析失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      activeAnalyses -= 1
+      void pumpAnalysisQueue()
     }
   }
 

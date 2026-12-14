@@ -73,16 +73,17 @@ const GROUPS: GroupSpec[] = [
   {
     title: '自动修复流水线',
     fields: [
-      { path: 'autoFix.enabled', label: '启用', type: 'switch', hint: '尚未接入，先占位。' },
+      { path: 'autoFix.enabled', label: '启用', type: 'switch', hint: '启用后才会自动分析/修复；启用时仓库地址必填。' },
       {
-        path: 'autoFix.autoDispatch',
-        label: '自动派单',
+        path: 'autoFix.autoAnalyze',
+        label: '自动分析',
         type: 'select',
         options: [
-          { value: 'off', label: '关闭（只手动）' },
+          { value: 'all', label: '全部问题（默认）' },
           { value: 'high-bug', label: '仅高优先级 BUG' },
-          { value: 'all', label: '全部问题' },
+          { value: 'off', label: '关闭（只手动）' },
         ],
+        hint: '新登记的问题是否自动开始只读分析。',
       },
       { path: 'autoFix.repoUrl', label: '仓库地址', type: 'text', placeholder: 'git@github.com:owner/repo.git' },
       { path: 'autoFix.baseBranch', label: '基线分支', type: 'text', placeholder: '留空读 origin/HEAD（通常 main）' },

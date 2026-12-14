@@ -157,6 +157,16 @@ export function volatileForm(schema) {
 - 版本解析仍用 `git tag --merged`（需要本地缓存仓库）；探测接口是近似版。
 - 分析会话跑在默认 preset 下，工具集未收窄；M2 应换成专用 preset（只读 + 禁 git 写操作）。
 
+## 自动分析（新登记的问题自动派单）
+
+- 配置项：`autoFix.autoAnalyze`，取值 `all`（默认，全部问题）/ `high-bug`（仅高优先级 BUG）/ `off`（仅手动）。
+- 触发点：`triage()` 成功 `addIssue`（及保存图片）后调用 `enqueueAutoAnalysis(issue)`；
+  只有 `autoFix.enabled` 且 `repoUrl` 非空时才会入队。
+- 队列：`analysisQueue` + 并发槽 `autoFix.maxConcurrent`（默认 1）；每条分析启动后
+  会等到 pipeline 状态离开 `preparing`/`analyzing` 才释放并发槽，避免同时跑多个分析会话。
+- **修复仍是手动**（分析完成后点「修复」）；修复会话结束后的 commit / push / 自动 draft PR 仍是自动的。
+- 旧的 `autoDispatch` 字段已移除（此前只是占位、从未接线）。
+
 ## M2 / M3-C：代码修复与 compare 链接（已跑通）
 
 用户手动在分析完成后点「修复」（`POST /qq-bot/fix {"id":N}`），流程：
