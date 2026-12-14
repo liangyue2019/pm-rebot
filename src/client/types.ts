@@ -136,8 +136,10 @@ export interface IssuePipeline {
   fixSummary?: string
   fixStartedAt?: number
   fixFinishedAt?: number
-  /** compare 链接（PR 通道 C：推分支后由人点开创建 PR）。 */
+  /** compare 链接或 PR 链接（PR 通道 C / A）。 */
   prUrl?: string
+  /** 自动创建的 PR 编号（api 模式）。 */
+  prNumber?: number
   publishedAt?: number
 }
 

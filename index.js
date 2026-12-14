@@ -17,7 +17,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -322,6 +322,59 @@ function unwrapVolatile(value) {
  */
 function maskUrlSecrets(text) {
   return str(text).replace(/\/\/[^/@\s]+@/g, '//***@').slice(0, 400)
+}
+
+/**
+ * 从 Git Credential Manager 取某个主机的凭据 token（不打印、不落盘）。
+ * 用 `git credential fill` 问 GCM；取不到或超时就返回空串。
+ * @param {string} host 主机名（默认 github.com）。
+ * @returns {Promise<string>}
+ */
+function gitCredentialToken(host = 'github.com') {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn('git', ['credential', 'fill'], {
+        windowsHide: true,
+        env: {
+          ...(globalThis.process?.env ?? {}),
+          GIT_TERMINAL_PROMPT: '0',
+          GCM_INTERACTIVE: 'never',
+        },
+      })
+    } catch {
+      resolve('')
+      return
+    }
+    let stdout = ''
+    let finished = false
+    const finish = (value) => {
+      if (finished) return
+      finished = true
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* ignore */ }
+      finish('')
+    }, 15_000)
+    if (typeof timer.unref === 'function') timer.unref()
+    child.on('error', () => { clearTimeout(timer); finish('') })
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8') })
+    child.stderr?.on('data', () => { /* 不记录，避免任何凭据相关输出进日志 */ })
+    child.on('close', () => {
+      clearTimeout(timer)
+      const matched = /^password=(.+)$/m.exec(stdout)
+      finish(matched ? matched[1].trim() : '')
+    })
+    try {
+      child.stdin.on('error', () => { clearTimeout(timer); finish('') })
+      child.stdin.write(`protocol=https\nhost=${host}\n\n`)
+      child.stdin.end()
+    } catch {
+      clearTimeout(timer)
+      finish('')
+    }
+  })
 }
 
 /**
@@ -2219,7 +2272,86 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * 推送修复分支到远端并生成 compare 链接。
+   * 取 GitHub token：环境变量 > .env > Git Credential Manager。
+   * @returns {Promise<string>}
+   */
+  async function resolveGithubToken() {
+    const env = globalThis.process?.env ?? {}
+    const fromEnv = str(env.GITHUB_TOKEN) || str(env.GH_TOKEN)
+    if (fromEnv.length > 0) return fromEnv
+    const dotenv = readDotEnv()
+    const fromFile = str(dotenv.values.GITHUB_TOKEN) || str(dotenv.values.GH_TOKEN)
+    if (fromFile.length > 0) return fromFile
+    return gitCredentialToken('github.com')
+  }
+
+  /**
+   * 用 GitHub REST API 创建 draft PR。
+   * @param {object} issue 问题记录。
+   * @param {object} pipeline 流水线状态。
+   * @param {string} token GitHub token。
+   * @returns {Promise<{ url: string, number: number }>}
+   */
+  async function createPullRequest(issue, pipeline, token) {
+    const parts = repoCoordinates(config.autoFix.repoUrl)
+    if (!parts || parts.host !== 'github.com') {
+      throw new Error('只有 github.com 的仓库支持自动创建 PR')
+    }
+    const base = pipeline.baseBranch || config.autoFix.baseBranch || 'main'
+    const title = `${issue.kind === 'bug' ? 'fix' : 'feat'}(#${issue.id}): ${issue.title}`.slice(0, 120)
+    const body = [
+      `由自动修复流水线生成（问题 #${issue.id}）。`,
+      '',
+      '## 问题',
+      issue.summary || issue.title,
+      issue.sourceText ? `\n原始消息：${String(issue.sourceText).slice(0, 600)}` : '',
+      '',
+      '## 分析结论',
+      String(pipeline.summary ?? '').slice(0, 1500),
+      '',
+      '## 修复说明',
+      String(pipeline.fixSummary ?? '').slice(0, 2000),
+      '',
+      `改动文件：${Array.isArray(pipeline.fixFiles) && pipeline.fixFiles.length > 0 ? pipeline.fixFiles.join('、') : '（见 diff）'}`,
+      `提交：${pipeline.fixCommit ?? ''}`,
+    ].join('\n')
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: 'application/vnd.github+json',
+      'content-type': 'application/json',
+      'x-github-api-version': '2022-11-28',
+      'user-agent': 'dsh-qq-bot',
+    }
+    const response = await fetch(`https://api.github.com/repos/${parts.owner}/${parts.repo}/pulls`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title, head: pipeline.fixBranch, base, body, draft: true }),
+    })
+    const text = await response.text()
+    let data = {}
+    try { data = JSON.parse(text) } catch { data = {} }
+    if (response.ok && data?.html_url) {
+      return { url: data.html_url, number: data.number }
+    }
+    const detail = String(data?.message ?? text).slice(0, 300)
+    // 同一 head 分支已经存在 PR 时复用。
+    if (response.status === 422 && /already exists/i.test(detail)) {
+      const existing = await fetch(
+        `https://api.github.com/repos/${parts.owner}/${parts.repo}/pulls?head=${encodeURIComponent(`${parts.owner}:${pipeline.fixBranch}`)}&state=open`,
+        { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'user-agent': 'dsh-qq-bot' } },
+      )
+      const listText = await existing.text()
+      let list = []
+      try { list = JSON.parse(listText) } catch { list = [] }
+      if (existing.ok && Array.isArray(list) && list.length > 0 && list[0]?.html_url) {
+        return { url: list[0].html_url, number: list[0].number }
+      }
+    }
+    throw new Error(`GitHub API ${response.status}：${detail}`)
+  }
+
+  /**
+   * 推送修复分支到远端，并按 prMode 生成 compare 链接或自动创建 PR。
    * @param {number} issueId 问题编号。
    * @returns {Promise<object>} 结果。
    */
@@ -2229,7 +2361,11 @@ export function apply(ctx, rawConfig) {
     if (!pipeline?.fixBranch || !pipeline?.fixCommit) {
       return { ok: false, message: '还没有可推送的修复提交' }
     }
-    if (pipeline.status === 'pr_ready' && pipeline.prUrl) {
+    if (pipeline.prNumber && pipeline.prUrl) {
+      return { ok: true, prUrl: pipeline.prUrl, branch: pipeline.fixBranch, number: pipeline.prNumber }
+    }
+    // 非 api 模式下已经生成过 compare 链接就直接返回；api 模式下允许把 compare 链接补成真正的 PR。
+    if (pipeline.status === 'pr_ready' && pipeline.prUrl && config.autoFix.prMode !== 'api') {
       return { ok: true, prUrl: pipeline.prUrl, branch: pipeline.fixBranch }
     }
     const worktree = pipeline.worktree
@@ -2246,12 +2382,46 @@ export function apply(ctx, rawConfig) {
       return { ok: false, message: `推送失败：${message}` }
     }
     const base = pipeline.baseBranch || config.autoFix.baseBranch || 'main'
-    const prUrl = compareUrl(config.autoFix.repoUrl, base, pipeline.fixBranch)
+    const compare = compareUrl(config.autoFix.repoUrl, base, pipeline.fixBranch)
+    if (config.autoFix.prMode === 'api') {
+      try {
+        const token = await resolveGithubToken()
+        if (token.length === 0) {
+          throw new Error('没有可用的 GitHub 凭据：请设置 GITHUB_TOKEN，或在 Git Credential Manager 中登录 github.com')
+        }
+        const created = await createPullRequest(issue, { ...pipeline, baseBranch: base }, token)
+        patchIssue(issueId, {
+          pipeline: {
+            ...pipeline,
+            status: 'pr_ready',
+            prUrl: created.url,
+            prNumber: created.number,
+            error: undefined,
+            publishedAt: Date.now(),
+          },
+        })
+        log(ctx, 'info', `问题 #${issueId} 已自动创建 PR #${created.number}：${created.url}`)
+        return { ok: true, prUrl: created.url, branch: pipeline.fixBranch, number: created.number }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        patchIssue(issueId, {
+          pipeline: {
+            ...pipeline,
+            status: 'fixed',
+            prUrl: compare,
+            error: `自动创建 PR 失败：${message}`,
+            fixFinishedAt: Date.now(),
+          },
+        })
+        log(ctx, 'warn', `问题 #${issueId} 自动创建 PR 失败：${message}`)
+        return { ok: false, message: `自动创建 PR 失败：${message}` }
+      }
+    }
     patchIssue(issueId, {
-      pipeline: { ...pipeline, status: 'pr_ready', prUrl, error: undefined, publishedAt: Date.now() },
+      pipeline: { ...pipeline, status: 'pr_ready', prUrl: compare, error: undefined, publishedAt: Date.now() },
     })
-    log(ctx, 'info', `问题 #${issueId} 已推送分支 ${pipeline.fixBranch}：${prUrl ?? '(无链接)'}`)
-    return { ok: true, prUrl, branch: pipeline.fixBranch }
+    log(ctx, 'info', `问题 #${issueId} 已推送分支 ${pipeline.fixBranch}：${compare ?? '(无链接)'}`)
+    return { ok: true, prUrl: compare, branch: pipeline.fixBranch }
   }
 
   /**

@@ -168,9 +168,15 @@ export function volatileForm(schema) {
 3. `watchFixSession`（会话空闲时触发）：`git add -A` + `git commit -m "fix(#N): …"`
    （插件用 `-c user.name=qq-bot` 显式身份），记录 `fixCommit`/`fixFiles`/`fixSummary`；
    如果没有产生改动则 `fix_failed`。
-4. `publishFix`（PR 通道 C）：`git push <repoUrl> HEAD:refs/heads/fix/issue-<id>`，
-   成功后生成 GitHub compare 链接 `https://github.com/<owner>/<repo>/compare/<base>...<branch>?expand=1`，
-   状态置 `pr_ready`；推送失败保留 `fixed` 状态 + 错误，面板显示「提交 PR」可重试（`POST /qq-bot/publish`）。
+4. `publishFix`（PR 通道 C / A）：`git push <repoUrl> HEAD:refs/heads/fix/issue-<id>`，
+   然后按 `autoFix.prMode`：
+   - `compare-link`：生成 GitHub compare 链接
+     `https://github.com/<owner>/<repo>/compare/<base>...<branch>?expand=1`，状态置 `pr_ready`；
+   - `api`：用 GitHub REST API 自动创建 **draft PR**（`POST /repos/{owner}/{repo}/pulls`），
+     记录 `prNumber` 与 `prUrl`（PR 的 html_url）；token 来源顺序：
+     `GITHUB_TOKEN`/`GH_TOKEN` 环境变量 → `.env` → Git Credential Manager（`git credential fill`，
+     不落盘、不打印）；同分支已有 open PR 时会复用；自动创建失败时保留 `fixed` + compare 链接，
+     面板显示「提交 PR」可重试（`POST /qq-bot/publish`）。
 
 状态机：`analyzing → analyzed → fixing → fixed → pr_ready`（失败为 `failed`/`fix_failed`）。
 
@@ -182,7 +188,10 @@ export function volatileForm(schema) {
 已知限制：
 - 修复会话仍用默认 preset（没有强制的只读/写边界），靠提示词 + 工作区隔离约束；M3 后续应上专用 preset。
 - 没有自动化测试的仓库无法自动验证修复，只能靠会话自检 + 人工 review；`testCommand` 配置项尚未在插件侧自动执行。
-- PR 通道 C 只生成 compare 链接，实际点「Create pull request」仍需人工一次确认；自动开 PR 需要后续接入 PAT/gh。
+- PR 通道 C 只生成 compare 链接；`autoFix.prMode = api` 可自动创建 draft PR（需要 GitHub 凭据，
+  优先读环境变量/.env，其次询问 Git Credential Manager）。自动开 PR 失败时回退 compare 链接。
+- 当前 profile 已把 `autoFix.prMode` 设为 `api`；问题 #5 已自动创建 draft PR #1
+  （https://github.com/liangyue2019/agent-usage-statistics/pull/1）。
 - `/qq-bot/*` HTTP 路由受 Host 登录令牌保护（401）；浏览器面板已登录可直接调用，脚本/curl 需带登录 cookie 或 token。
 - 新增调试/编排工具 `qq_autofix`（action: analyze/fix/publish, id），便于 agent 侧触发同一套流程。
 

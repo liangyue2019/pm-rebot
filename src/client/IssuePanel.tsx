@@ -97,7 +97,9 @@ function PipelineBlock({ pipeline }: { pipeline: IssuePipeline }) {
             <span>改动 {pipeline.fixFiles.length} 个文件</span>
           ) : null}
           {pipeline.prUrl ? (
-            <a href={pipeline.prUrl} target="_blank" rel="noreferrer">打开 PR 创建页</a>
+            <a href={pipeline.prUrl} target="_blank" rel="noreferrer">
+              {pipeline.prNumber ? `打开 PR #${pipeline.prNumber}` : '打开 PR 创建页'}
+            </a>
           ) : null}
         </div>
       ) : null}
