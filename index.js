@@ -2541,9 +2541,12 @@ export function apply(ctx, rawConfig) {
   }
 
   // 面板数据接口：客户端面板直接读这个只读 JSON。
-  const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
-  if (webServer && typeof webServer.register === 'function') {
-    ctx.effect(() => webServer.register({
+  // 用 inject 等待 webServer 就绪：插件可能先于 webServer 启动，直接 ctx.get 会拿到 undefined，
+  // 那样所有路由都不会注册（面板表现为 HTTP 404）。
+  const registerWebRoutes = (webCtx) => {
+    const webServer = webCtx?.webServer ?? (typeof webCtx?.get === 'function' ? webCtx.get('webServer') : undefined)
+    if (!webServer || typeof webServer.register !== 'function') return
+    webCtx.effect(() => webServer.register({
       kind: 'exact',
       path: config.issueRoute,
       resource: async () => new Response(JSON.stringify({
@@ -2562,7 +2565,7 @@ export function apply(ctx, rawConfig) {
       }),
     }))
     // 面板里的图片证据：只读静态文件，带路径穿越保护。
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webServer.register({
       kind: 'prefix',
       path: '/qq-bot/media',
       resource: async (request) => {
@@ -2586,7 +2589,7 @@ export function apply(ctx, rawConfig) {
     }))
     // 设置页的「测试连接」：只读探测仓库可达性、基线分支与 tag，不落盘。
     // 用 handler 而不是 resource：resource 只应答 GET/HEAD，POST 会被 405 拦掉。
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webServer.register({
       kind: 'exact',
       path: '/qq-bot/autofix/check',
       handler: async (req, res) => {
@@ -2624,7 +2627,7 @@ export function apply(ctx, rawConfig) {
       },
     }))
     // M1：为一条问题启动只读分析（同步仓库 → 解析版本 → 切工作区 → 建会话）。
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webServer.register({
       kind: 'exact',
       path: '/qq-bot/analyze',
       handler: async (req, res) => {
@@ -2661,7 +2664,7 @@ export function apply(ctx, rawConfig) {
       },
     }))
     // M2：为一条问题启动修复（需要先完成分析）。
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webServer.register({
       kind: 'exact',
       path: '/qq-bot/fix',
       handler: async (req, res) => {
@@ -2698,7 +2701,7 @@ export function apply(ctx, rawConfig) {
       },
     }))
     // M3-C：手动重试推送并生成 compare 链接。
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webServer.register({
       kind: 'exact',
       path: '/qq-bot/publish',
       handler: async (req, res) => {
@@ -2734,6 +2737,13 @@ export function apply(ctx, rawConfig) {
         }
       },
     }))
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], registerWebRoutes)
+  } else if (typeof ctx.get === 'function') {
+    const webServer = ctx.get('webServer')
+    if (webServer) registerWebRoutes({ webServer, effect: (fn) => ctx.effect(fn) })
   }
 
   // ── 问题状态流转：已分析→处理中；有 PR→待审核；PR 审核通过/已合并→已完成 ──

@@ -211,6 +211,9 @@ export function volatileForm(schema) {
 - 当前 profile 已把 `autoFix.prMode` 设为 `api`；问题 #5 已自动创建 draft PR #1
   （https://github.com/liangyue2019/agent-usage-statistics/pull/1）。
 - `/qq-bot/*` HTTP 路由受 Host 登录令牌保护（401）；浏览器面板已登录可直接调用，脚本/curl 需带登录 cookie 或 token。
+- **路由注册必须用 `ctx.inject(['webServer'], ...)` 等待服务就绪**：插件可能先于 webServer 启动，
+  此时 `ctx.get('webServer')` 是 undefined，直接 `if (webServer) register(...)` 会静默跳过全部路由，
+  面板表现为 `HTTP 404`（数据没丢，只是 `/qq-bot/issues` 没注册）。已在 2026-12-15 修复。
 - 新增调试/编排工具 `qq_autofix`（action: analyze/fix/publish, id），便于 agent 侧触发同一套流程。
 
 
